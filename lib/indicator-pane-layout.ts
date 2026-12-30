@@ -1,3 +1,7 @@
+export const COMPACT_PANE_HEIGHT_FACTOR = 0.8;
+
+const COMPACT_PANE_IDS = new Set(["rsi", "macd"]);
+
 export function paneStretchFactors(paneCount: number): { main: number; pane: number } {
   if (paneCount <= 0) {
     return { main: 1, pane: 1 };
@@ -12,6 +16,18 @@ export function paneStretchFactors(paneCount: number): { main: number; pane: num
     return { main: 2.6, pane: 1 };
   }
   return { main: 2.2, pane: 1 };
+}
+
+export function paneLayoutStretches(paneIds: string[]): { main: number; panes: number[] } {
+  const base = paneStretchFactors(paneIds.length);
+  const panes = paneIds.map((id) =>
+    COMPACT_PANE_IDS.has(id) ? base.pane * COMPACT_PANE_HEIGHT_FACTOR : base.pane,
+  );
+  const freed = panes.reduce((sum, stretch) => sum + (base.pane - stretch), 0);
+  return {
+    main: base.main + freed,
+    panes,
+  };
 }
 
 export function chartMinHeightClass(paneCount: number): string {

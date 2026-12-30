@@ -21,7 +21,7 @@ import {
 } from "@/lib/chart-drawings";
 import { TrendlinePrimitive } from "@/lib/trendline-primitive";
 import { paneIndicatorSpecs } from "@/lib/indicator-engine";
-import { paneStretchFactors } from "@/lib/indicator-pane-layout";
+import { paneLayoutStretches } from "@/lib/indicator-pane-layout";
 import {
   nextIndicatorSeries,
   type IndicatorOutputSeries,
@@ -857,10 +857,10 @@ export function MarketChart({
           }
 
           const panes = chart.panes();
-          const stretch = paneStretchFactors(panes.length - 1);
+          const stretch = paneLayoutStretches(paneResults.map((pane) => pane.indicatorId));
           panes[0]?.setStretchFactor(stretch.main);
           for (let index = 1; index < panes.length; index += 1) {
-            panes[index]?.setStretchFactor(stretch.pane);
+            panes[index]?.setStretchFactor(stretch.panes[index - 1] ?? 1);
           }
           appliedPaneLayoutRef.current = paneLayoutKey;
           appliedPaneRevisionRef.current = historyRevision;
