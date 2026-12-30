@@ -130,6 +130,17 @@ export function createDrawingId(): string {
   return `d_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+export function removeDrawingById(drawings: ChartDrawing[], id: string | null | undefined): ChartDrawing[] {
+  if (!id) {
+    return drawings;
+  }
+  return drawings.filter((drawing) => drawing.id !== id);
+}
+
+export function isChartOverlayTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest("[data-chart-overlay]") !== null;
+}
+
 export function interpolateTime(bars: OhlcvBar[], logical: number): number | null {
   if (bars.length === 0 || !Number.isFinite(logical)) {
     return null;

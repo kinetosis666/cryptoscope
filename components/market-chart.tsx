@@ -9,7 +9,9 @@ import {
   createDrawingId,
   distanceToSegment,
   interpolateTime,
+  isChartOverlayTarget,
   loadDrawings,
+  removeDrawingById,
   saveDrawings,
   timeToLogical,
   type ChartDrawing,
@@ -1046,7 +1048,7 @@ export function MarketChart({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.key === "Delete" || event.key === "Backspace") && selectedIdRef.current) {
-        persistDrawings(drawingsRef.current.filter((drawing) => drawing.id !== selectedIdRef.current));
+        persistDrawings(removeDrawingById(drawingsRef.current, selectedIdRef.current));
         setSelectedId(null);
       }
       if (event.key === "Escape") {
@@ -1103,6 +1105,9 @@ export function MarketChart({
   };
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (isChartOverlayTarget(event.target)) {
+      return;
+    }
     const chart = chartRef.current;
     const series = priceSeriesRef.current;
     const point = localPoint(event);
@@ -1176,6 +1181,9 @@ export function MarketChart({
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (isChartOverlayTarget(event.target) && dragRef.current === null) {
+      return;
+    }
     const chart = chartRef.current;
     const series = priceSeriesRef.current;
     const point = localPoint(event);
@@ -1271,6 +1279,7 @@ export function MarketChart({
           enableMainChartAutoScale(chart);
         }}
         style={{ right: Math.max(priceScaleWidth, 8) + 6 }}
+        data-chart-overlay=""
         className="absolute bottom-8 z-20 grid h-6 w-6 cursor-pointer place-items-center rounded-sm border border-[#2a2e39] bg-[#131722]/90 text-[11px] font-semibold text-[#787b86] hover:bg-[#1e222d] hover:text-[#d1d4dc] disabled:cursor-default disabled:opacity-40"
       >
         A
@@ -1288,10 +1297,11 @@ export function MarketChart({
           }
         }}
         onDelete={() => {
-          if (!selectedId) {
+          const id = selectedIdRef.current;
+          if (!id) {
             return;
           }
-          persistDrawings(drawings.filter((drawing) => drawing.id !== selectedId));
+          persistDrawings(removeDrawingById(drawingsRef.current, id));
           setSelectedId(null);
         }}
         onClear={() => {

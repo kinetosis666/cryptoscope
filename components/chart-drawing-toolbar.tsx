@@ -28,7 +28,10 @@ export function ChartDrawingToolbar({
   onClear,
 }: ChartDrawingToolbarProps) {
   return (
-    <div className="absolute top-16 left-2 z-20 flex flex-col gap-1 rounded-sm border border-[#2a2e39] bg-[#131722]/95 p-1 shadow-lg sm:top-14">
+    <div
+      data-chart-overlay=""
+      className="absolute top-16 left-2 z-20 flex flex-col gap-1 rounded-sm border border-[#2a2e39] bg-[#131722]/95 p-1 shadow-lg sm:top-14"
+    >
       {TOOLS.map((item) => {
         const Icon = item.icon;
         const selected = tool === item.id;

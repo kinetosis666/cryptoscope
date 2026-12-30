@@ -6,8 +6,10 @@ import {
   chartBarsTimeKey,
   interpolateTime,
   parseDrawings,
+  removeDrawingById,
   serializeDrawings,
   timeToLogical,
+  type ChartDrawing,
 } from "./chart-drawings.ts";
 import type { OhlcvBar } from "./market-data.ts";
 
@@ -69,4 +71,44 @@ test("chartBarsTimeKey ignores live OHLC updates and changes when the series gro
 test("distanceToSegment measures the nearest point on a trend line", () => {
   assert.equal(distanceToSegment({ x: 5, y: 5 }, { x: 0, y: 0 }, { x: 10, y: 0 }), 5);
   assert.equal(distanceToSegment({ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 10, y: 0 }), 0);
+});
+
+const sampleDrawings: ChartDrawing[] = [
+  { id: "h1", type: "horizontal", price: 48000 },
+  { id: "t1", type: "trend", start: { time: 100, price: 10 }, end: { time: 160, price: 12 } },
+  { id: "h2", type: "horizontal", price: 49000 },
+];
+
+test("removeDrawingById deletes only the selected horizontal line", () => {
+  assert.deepEqual(
+    removeDrawingById(sampleDrawings, "h1").map((drawing) => drawing.id),
+    ["t1", "h2"],
+  );
+});
+
+test("removeDrawingById deletes only the selected trend line", () => {
+  assert.deepEqual(
+    removeDrawingById(sampleDrawings, "t1").map((drawing) => drawing.id),
+    ["h1", "h2"],
+  );
+});
+
+test("removeDrawingById keeps the other drawings and allows a later delete", () => {
+  const afterFirst = removeDrawingById(sampleDrawings, "h1");
+  assert.deepEqual(
+    afterFirst.map((drawing) => drawing.id),
+    ["t1", "h2"],
+  );
+  assert.deepEqual(
+    removeDrawingById(afterFirst, "h2").map((drawing) => drawing.id),
+    ["t1"],
+  );
+});
+
+test("removeDrawingById leaves every drawing in place when nothing is selected", () => {
+  assert.equal(removeDrawingById(sampleDrawings, null), sampleDrawings);
+  assert.deepEqual(
+    removeDrawingById(sampleDrawings, null).map((drawing) => drawing.id),
+    ["h1", "t1", "h2"],
+  );
 });
