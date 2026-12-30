@@ -8,6 +8,7 @@ import {
   screenerQuoteStateOnSuccess,
   shouldApplyScreenerQuoteResult,
   visibleScreenerQuoteState,
+  mergeScreenerQuote,
 } from "./screener-quotes.ts";
 
 const binancePairs = [{ nativeSymbol: "BTCUSDT" }, { nativeSymbol: "ETHUSDT" }];
@@ -76,4 +77,19 @@ test("late screener responses from the previous exchange are ignored", async () 
   assert.equal(current.pairKey, krakenKey);
   assert.equal(current.quotes["BTC/USDT"]?.lastPrice, 48111);
   assert.equal(visibleScreenerQuoteState(current, "kraken", krakenPairs).quotes["BTC/USDT"]?.lastPrice, 48111);
+});
+
+test("mergeScreenerQuote keeps previous 24h stats when a live tick only updates price", () => {
+  const previous = { lastPrice: 48000, openPrice: 47000, changePercent: 2.1, volume: 12, quoteVolume: 576000 };
+  const merged = mergeScreenerQuote(previous, {
+    lastPrice: 48150,
+    openPrice: 0,
+    changePercent: Number.NaN,
+    volume: 0,
+    quoteVolume: 0,
+  });
+  assert.equal(merged.lastPrice, 48150);
+  assert.equal(merged.openPrice, 47000);
+  assert.equal(merged.volume, 12);
+  assert.equal(merged.quoteVolume, 576000);
 });

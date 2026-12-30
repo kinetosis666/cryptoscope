@@ -12,6 +12,7 @@ import type {
 
 const REST_BASE = "https://api.kraken.com/0/public";
 const WS_URL = "wss://ws.kraken.com/v2";
+const KRAKEN_TICKER_SUBSCRIBE_SIZE = 100;
 
 const INTERVAL_MINUTES: Record<Timeframe, number> = {
   "1m": 1,
@@ -366,15 +367,18 @@ export const krakenAdapter: ExchangeAdapter = {
         next.close();
         return;
       }
-      next.send(
-        JSON.stringify({
-          method: "subscribe",
-          params: {
-            channel: "ticker",
-            symbol: pairs.map((pair) => pair.streamSymbol),
-          },
-        }),
-      );
+      const symbols = pairs.map((pair) => pair.streamSymbol);
+      for (let index = 0; index < symbols.length; index += KRAKEN_TICKER_SUBSCRIBE_SIZE) {
+        next.send(
+          JSON.stringify({
+            method: "subscribe",
+            params: {
+              channel: "ticker",
+              symbol: symbols.slice(index, index + KRAKEN_TICKER_SUBSCRIBE_SIZE),
+            },
+          }),
+        );
+      }
       handlers.onOpen();
     };
 

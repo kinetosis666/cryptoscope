@@ -8,11 +8,40 @@ import {
   sortCandles,
 } from "../candles";
 import { fetchJson } from "../http";
-import type { ExchangeAdapter, LiveConnection, MarketPair, Ticker24h } from "../types";
+import type { ExchangeAdapter, LiveConnection, MarketPair, Ticker24h, TickerHandlers } from "../types";
 
 const WS_URL = "wss://advanced-trade-ws.coinbase.com";
 
 const CANDLE_LIMIT = 350;
+
+function parseCoinbaseTickerEvent(ticker: {
+  product_id?: unknown;
+  price?: unknown;
+  volume_24_h?: unknown;
+  price_percent_chg_24_h?: unknown;
+}): { nativeSymbol: string; ticker: Ticker24h } | null {
+  if (!ticker.product_id) {
+    return null;
+  }
+  try {
+    const lastPrice = parseMarketNumber(ticker.price, "Coinbase ticker price");
+    const changePercent = parseMarketNumber(ticker.price_percent_chg_24_h ?? 0, "Coinbase 24h change");
+    const volume = parseMarketNumber(ticker.volume_24_h ?? 0, "Coinbase volume");
+    const openPrice = changePercent === -100 ? lastPrice : lastPrice / (1 + changePercent / 100);
+    return {
+      nativeSymbol: String(ticker.product_id),
+      ticker: {
+        lastPrice,
+        openPrice,
+        changePercent,
+        volume,
+        quoteVolume: volume * lastPrice,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
 
 const GRANULARITY: Record<Timeframe, string> = {
   "1m": "ONE_MINUTE",
@@ -253,8 +282,96 @@ export const coinbaseAdapter: ExchangeAdapter = {
     return result;
   },
 
-  connectTickers(): LiveConnection {
-    return { close() {} };
+  connectTickers(pairs, handlers: TickerHandlers): LiveConnection {
+    if (pairs.length === 0) {
+      return { close() {} };
+    }
+
+    let closed = false;
+    let socket: WebSocket | null = null;
+    const wanted = new Set(pairs.map((pair) => pair.nativeSymbol));
+    const next = new WebSocket(WS_URL);
+    socket = next;
+
+    next.onopen = () => {
+      if (closed || socket !== next) {
+        next.close();
+        return;
+      }
+      next.send(JSON.stringify({ type: "subscribe", channel: "heartbeats" }));
+      next.send(
+        JSON.stringify({
+          type: "subscribe",
+          product_ids: pairs.map((pair) => pair.streamSymbol),
+          channel: "ticker",
+        }),
+      );
+      handlers.onOpen();
+    };
+
+    next.onmessage = (event) => {
+      if (closed || socket !== next) {
+        return;
+      }
+      try {
+        const payload = JSON.parse(String(event.data)) as {
+          channel?: string;
+          events?: Array<{
+            tickers?: Array<{
+              product_id?: unknown;
+              price?: unknown;
+              volume_24_h?: unknown;
+              price_percent_chg_24_h?: unknown;
+            }>;
+          }>;
+        };
+        if (payload.channel !== "ticker" || !payload.events) {
+          return;
+        }
+        for (const item of payload.events) {
+          for (const ticker of item.tickers ?? []) {
+            const parsed = parseCoinbaseTickerEvent(ticker);
+            if (!parsed || !wanted.has(parsed.nativeSymbol)) {
+              continue;
+            }
+            handlers.onTicker(parsed.nativeSymbol, parsed.ticker);
+          }
+        }
+      } catch {
+        // Ignore malformed public ticker payloads.
+      }
+    };
+
+    next.onerror = () => {
+      if (!closed && socket === next) {
+        handlers.onError();
+      }
+    };
+
+    next.onclose = () => {
+      if (closed || socket !== next) {
+        return;
+      }
+      socket = null;
+      handlers.onClose();
+    };
+
+    return {
+      close() {
+        closed = true;
+        if (!socket) {
+          return;
+        }
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
+        if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+          socket.close();
+        }
+        socket = null;
+      },
+    };
   },
 
   connectLive(pair, timeframe, handlers): LiveConnection {

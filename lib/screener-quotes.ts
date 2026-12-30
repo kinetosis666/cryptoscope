@@ -75,3 +75,34 @@ export function screenerQuoteStateOnError(
 export function shouldApplyScreenerQuoteResult(activePairKey: string, resultPairKey: string): boolean {
   return activePairKey === resultPairKey;
 }
+
+export function mergeScreenerQuote(previous: Ticker24h | undefined, incoming: Ticker24h): Ticker24h {
+  const lastPrice = incoming.lastPrice;
+  const openPrice =
+    incoming.openPrice > 0 ? incoming.openPrice : previous?.openPrice && previous.openPrice > 0 ? previous.openPrice : lastPrice;
+  const changePercent = Number.isFinite(incoming.changePercent)
+    ? incoming.changePercent
+    : openPrice === 0
+      ? 0
+      : ((lastPrice - openPrice) / openPrice) * 100;
+  const volume = incoming.volume > 0 ? incoming.volume : (previous?.volume ?? incoming.volume);
+  const quoteVolume = incoming.quoteVolume > 0 ? incoming.quoteVolume : (previous?.quoteVolume ?? incoming.quoteVolume);
+  return {
+    lastPrice,
+    openPrice,
+    changePercent,
+    volume,
+    quoteVolume,
+  };
+}
+
+export function applyScreenerTicker(
+  quotes: Record<string, Ticker24h>,
+  pairId: string,
+  ticker: Ticker24h,
+): Record<string, Ticker24h> {
+  return {
+    ...quotes,
+    [pairId]: mergeScreenerQuote(quotes[pairId], ticker),
+  };
+}

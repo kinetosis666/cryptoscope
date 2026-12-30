@@ -15,6 +15,48 @@ const REST_FALLBACK = "https://data-api.binance.vision";
 const WS_BASE = "wss://stream.binance.com:9443";
 const WS_FALLBACK = "wss://data-stream.binance.vision";
 const KLINE_LIMIT = 1000;
+export const BINANCE_COMBINED_TICKER_LIMIT = 40;
+
+function parseBinanceTickerEvent(data: unknown): { nativeSymbol: string; ticker: Ticker24h } | null {
+  if (!data || typeof data !== "object") {
+    return null;
+  }
+  const row = data as Record<string, unknown>;
+  if ((row.e !== "24hrTicker" && row.e !== "1dTicker") || typeof row.s !== "string") {
+    return null;
+  }
+  try {
+    return {
+      nativeSymbol: row.s,
+      ticker: {
+        lastPrice: parseMarketNumber(row.c, "Binance last price"),
+        openPrice: parseMarketNumber(row.o, "Binance open price"),
+        changePercent: parseMarketNumber(row.P, "Binance 24h change"),
+        volume: parseMarketNumber(row.v, "Binance volume"),
+        quoteVolume: parseMarketNumber(row.q, "Binance quote volume"),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function binanceTickerEvents(payload: unknown): unknown[] {
+  if (Array.isArray(payload)) {
+    return payload;
+  }
+  if (!payload || typeof payload !== "object") {
+    return [];
+  }
+  const wrapped = payload as { data?: unknown };
+  if (Array.isArray(wrapped.data)) {
+    return wrapped.data;
+  }
+  if (wrapped.data) {
+    return [wrapped.data];
+  }
+  return [];
+}
 
 const INTERVAL: Record<Timeframe, string> = {
   "1m": "1m",
@@ -288,7 +330,11 @@ export const binanceAdapter: ExchangeAdapter = {
     let closed = false;
     let usingFallback = false;
     let socket: WebSocket | null = null;
-    const streams = pairs.map((pair) => `${pair.streamSymbol}@ticker`).join("/");
+    const wanted = new Set(pairs.map((pair) => pair.nativeSymbol));
+    const streams =
+      pairs.length > BINANCE_COMBINED_TICKER_LIMIT
+        ? "!ticker_1d@arr"
+        : pairs.map((pair) => `${pair.streamSymbol}@ticker`).join("/");
 
     const open = () => {
       if (closed) {
@@ -310,18 +356,13 @@ export const binanceAdapter: ExchangeAdapter = {
           return;
         }
         try {
-          const payload = JSON.parse(String(event.data)) as { data?: Record<string, unknown> };
-          const data = payload.data;
-          if (!data || data.e !== "24hrTicker" || typeof data.s !== "string") {
-            return;
+          for (const item of binanceTickerEvents(JSON.parse(String(event.data)))) {
+            const parsed = parseBinanceTickerEvent(item);
+            if (!parsed || !wanted.has(parsed.nativeSymbol)) {
+              continue;
+            }
+            handlers.onTicker(parsed.nativeSymbol, parsed.ticker);
           }
-          handlers.onTicker(data.s, {
-            lastPrice: parseMarketNumber(data.c, "Binance last price"),
-            openPrice: parseMarketNumber(data.o, "Binance open price"),
-            changePercent: parseMarketNumber(data.P, "Binance 24h change"),
-            volume: parseMarketNumber(data.v, "Binance volume"),
-            quoteVolume: parseMarketNumber(data.q, "Binance quote volume"),
-          });
         } catch {
           // Keep the last good ticker if a public payload is malformed.
         }

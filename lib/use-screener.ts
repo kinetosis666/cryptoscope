@@ -1,20 +1,16 @@
 "use client";
 
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { getExchange } from "@/lib/market/registry";
 import type { ExchangeId, MarketPair, Ticker24h } from "@/lib/market/types";
 import {
   parseScreenerCollapsed,
-  SCREENER_REFRESH_MS,
   SCREENER_STORAGE_KEY,
   serializeScreenerCollapsed,
 } from "@/lib/screener";
+import { createScreenerQuoteSession } from "@/lib/screener-live";
 import {
   emptyScreenerQuoteState,
   screenerPairKey,
-  screenerQuoteStateOnError,
-  screenerQuoteStateOnSuccess,
-  shouldApplyScreenerQuoteResult,
   visibleScreenerQuoteState,
   type ScreenerQuoteState,
 } from "@/lib/screener-quotes";
@@ -83,51 +79,12 @@ export function useScreenerQuotes(exchangeId: ExchangeId, pairs: MarketPair[]): 
       return;
     }
 
-    let cancelled = false;
-    const abort = new AbortController();
-    const requestPairKey = pairKey;
-
-    const load = async () => {
-      try {
-        const tickers = await getExchange(exchangeId).fetchMarketTickers(pairs, abort.signal);
-        if (cancelled) {
-          return;
-        }
-        const quotes: Record<string, Ticker24h> = {};
-        for (const pair of pairs) {
-          const ticker = tickers[pair.nativeSymbol];
-          if (ticker) {
-            quotes[pair.id] = ticker;
-          }
-        }
-        setState(screenerQuoteStateOnSuccess(requestPairKey, quotes));
-      } catch (caught) {
-        if (cancelled || abort.signal.aborted) {
-          return;
-        }
-        const message = caught instanceof Error ? caught.message : "Unable to load screener markets.";
-        setState((current) =>
-          screenerQuoteStateOnError(
-            shouldApplyScreenerQuoteResult(current.pairKey, requestPairKey)
-              ? current
-              : emptyScreenerQuoteState(requestPairKey, false),
-            requestPairKey,
-            message,
-          ),
-        );
-      }
-    };
-
-    void load();
-    const timer = window.setInterval(() => {
-      void load();
-    }, SCREENER_REFRESH_MS);
-
-    return () => {
-      cancelled = true;
-      abort.abort();
-      window.clearInterval(timer);
-    };
+    const session = createScreenerQuoteSession({
+      exchangeId,
+      pairs,
+      onState: setState,
+    });
+    return () => session.dispose();
     // pairKey captures the current exchange catalog.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exchangeId, pairKey]);

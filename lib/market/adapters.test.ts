@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { TIMEFRAMES, type Timeframe } from "../market-data.ts";
-import { binanceAdapter, normalizeBinanceKlineEvent, normalizeBinanceKlineRow } from "./adapters/binance.ts";
+import { BINANCE_COMBINED_TICKER_LIMIT, binanceAdapter, normalizeBinanceKlineEvent, normalizeBinanceKlineRow } from "./adapters/binance.ts";
 import { coinbaseAdapter, normalizeCoinbaseCandle } from "./adapters/coinbase.ts";
 import { krakenAdapter, normalizeKrakenCandle, normalizeKrakenOhlcEvent, parseKrakenOhlcRows, readKrakenResult } from "./adapters/kraken.ts";
 import { formatMarketDataError, MarketDataError } from "./errors.ts";
@@ -445,5 +445,108 @@ test("Coinbase older candles request the previous 350-bar window", async () => {
     assert.match(urls[0] ?? "", /limit=350/);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("ticker subscriptions share one connection per exchange", async () => {
+  const originalWebSocket = globalThis.WebSocket;
+  FakeWebSocket.instances = [];
+  globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+
+  const tickers: Array<{ symbol: string; lastPrice: number }> = [];
+  const handlers = {
+    onTicker(symbol: string, ticker: { lastPrice: number }) {
+      tickers.push({ symbol, lastPrice: ticker.lastPrice });
+    },
+    onOpen() {},
+    onClose() {},
+    onError() {},
+  };
+
+  try {
+    const binance = binanceAdapter.connectTickers([BTC_PAIR], handlers);
+    await Promise.resolve();
+    assert.equal(FakeWebSocket.instances.length, 1);
+    assert.match(FakeWebSocket.instances[0]?.url ?? "", /btcusdt@ticker/);
+    FakeWebSocket.instances[0]?.onmessage?.({
+      data: JSON.stringify({
+        data: { e: "24hrTicker", s: "BTCUSDT", c: "48111", o: "47000", P: "2.3", v: "10", q: "480000" },
+      }),
+    });
+    binance.close();
+
+    const manyPairs = Array.from({ length: BINANCE_COMBINED_TICKER_LIMIT + 1 }, (_, index) => ({
+      id: `C${index}/USDT`,
+      base: `C${index}`,
+      quote: "USDT",
+      nativeSymbol: `C${index}USDT`,
+      streamSymbol: `c${index}usdt`,
+    }));
+    FakeWebSocket.instances = [];
+    const allMarket = binanceAdapter.connectTickers(manyPairs, handlers);
+    await Promise.resolve();
+    assert.equal(FakeWebSocket.instances.length, 1);
+    assert.match(FakeWebSocket.instances[0]?.url ?? "", /!ticker_1d@arr/);
+    FakeWebSocket.instances[0]?.onmessage?.({
+      data: JSON.stringify({
+        data: [{ e: "1dTicker", s: "C0USDT", c: "12", o: "10", P: "20", v: "3", q: "36" }],
+      }),
+    });
+    allMarket.close();
+
+    FakeWebSocket.instances = [];
+    const kraken = krakenAdapter.connectTickers([KRAKEN_PAIR], handlers);
+    await Promise.resolve();
+    assert.equal(FakeWebSocket.instances.length, 1);
+    const krakenSubscribe = JSON.parse(FakeWebSocket.instances[0]?.sent[0] ?? "{}") as {
+      params?: { channel?: string; symbol?: string[] };
+    };
+    assert.equal(krakenSubscribe.params?.channel, "ticker");
+    assert.deepEqual(krakenSubscribe.params?.symbol, ["BTC/USD"]);
+    FakeWebSocket.instances[0]?.onmessage?.({
+      data: JSON.stringify({
+        channel: "ticker",
+        data: [{ symbol: "BTC/USD", last: 48050, volume: 8, change_pct: 1.5, vwap: 47900 }],
+      }),
+    });
+    kraken.close();
+
+    FakeWebSocket.instances = [];
+    const coinbase = coinbaseAdapter.connectTickers([COINBASE_PAIR], handlers);
+    await Promise.resolve();
+    assert.equal(FakeWebSocket.instances.length, 1);
+    const coinbaseSubscribe = FakeWebSocket.instances[0]?.sent
+      .map((item) => JSON.parse(item) as { channel?: string; product_ids?: string[] })
+      .find((item) => item.channel === "ticker");
+    assert.deepEqual(coinbaseSubscribe?.product_ids, ["BTC-USD"]);
+    FakeWebSocket.instances[0]?.onmessage?.({
+      data: JSON.stringify({
+        channel: "ticker",
+        events: [
+          {
+            tickers: [
+              {
+                product_id: "BTC-USD",
+                price: "48200",
+                volume_24_h: "15",
+                price_percent_chg_24_h: "1.2",
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    coinbase.close();
+
+    assert.deepEqual(
+      tickers.map((item) => item.symbol),
+      ["BTCUSDT", "C0USDT", "XBTUSD", "BTC-USD"],
+    );
+    assert.deepEqual(
+      tickers.map((item) => item.lastPrice),
+      [48111, 12, 48050, 48200],
+    );
+  } finally {
+    globalThis.WebSocket = originalWebSocket;
   }
 });
