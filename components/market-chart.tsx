@@ -1,0 +1,1322 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { IChartApi, IPriceLine, ISeriesApi, Logical, MouseEventParams, UTCTimestamp } from "lightweight-charts";
+import { ChartDrawingToolbar } from "@/components/chart-drawing-toolbar";
+import {
+  chartBarsTimeKey,
+  createDrawingId,
+  distanceToSegment,
+  interpolateTime,
+  loadDrawings,
+  saveDrawings,
+  timeToLogical,
+  type ChartDrawing,
+  type DrawingPoint,
+  type DrawingTool,
+  type TrendDrawing,
+} from "@/lib/chart-drawings";
+import { TrendlinePrimitive } from "@/lib/trendline-primitive";
+import { paneIndicatorSpecs } from "@/lib/indicator-engine";
+import { paneStretchFactors } from "@/lib/indicator-pane-layout";
+import {
+  nextIndicatorSeries,
+  type IndicatorOutputSeries,
+  type IndicatorSeriesState,
+} from "@/lib/indicator-series";
+import {
+  type EnabledIndicators,
+  type HistogramPoint,
+  type IndicatorPoint,
+} from "@/lib/indicators";
+import {
+  canLoadOlderHistory,
+  olderHistoryRequestKey,
+  prependShift,
+  shiftVisibleLogicalRange,
+  shouldRequestOlderHistory,
+} from "@/lib/market/history";
+import { formatChartCrosshairTime, formatChartTickMark } from "@/lib/chart-time";
+import {
+  formatPrice,
+  formatVolume,
+  type ChartType,
+  type OhlcvBar,
+} from "@/lib/market-data";
+
+type ChartsModule = typeof import("lightweight-charts");
+
+type MarketChartProps = {
+  bars: OhlcvBar[];
+  chartType: ChartType;
+  showGrid: boolean;
+  historyKey: string;
+  enabledIndicators: EnabledIndicators;
+  exchangeId: string;
+  pairId: string;
+  timeframe: string;
+  loading?: boolean;
+  historyRevision?: number;
+  visibleTimeRange?: { from: number; to: number } | null;
+  historyLoading?: boolean;
+  historyExhausted?: boolean;
+  historyError?: string | null;
+  onNeedOlderHistory?: () => void;
+};
+
+type DragState =
+  | { kind: "horizontal"; id: string }
+  | { kind: "trend-start"; id: string }
+  | { kind: "trend-end"; id: string }
+  | { kind: "trend-move"; id: string; origin: DrawingPoint; start: DrawingPoint; end: DrawingPoint };
+
+const UP = "#089981";
+const DOWN = "#f23645";
+function volumePoint(bar: OhlcvBar) {
+  return {
+    time: bar.time as UTCTimestamp,
+    value: bar.volume,
+    color: bar.close >= bar.open ? "rgba(8, 153, 129, 0.45)" : "rgba(242, 54, 69, 0.45)",
+  };
+}
+
+function candlePoint(bar: OhlcvBar) {
+  return {
+    time: bar.time as UTCTimestamp,
+    open: bar.open,
+    high: bar.high,
+    low: bar.low,
+    close: bar.close,
+  };
+}
+
+function linePoint(bar: OhlcvBar) {
+  return {
+    time: bar.time as UTCTimestamp,
+    value: bar.close,
+  };
+}
+
+function indicatorLinePoint(point: IndicatorPoint) {
+  return {
+    time: point.time as UTCTimestamp,
+    value: point.value,
+  };
+}
+
+function histogramPoint(point: HistogramPoint) {
+  return {
+    time: point.time as UTCTimestamp,
+    value: point.value,
+    color: point.color,
+  };
+}
+
+function formatMaybe(value: number | null): string {
+  return value === null ? "—" : formatPrice(value);
+}
+
+const HIT_LINE_PX = 7;
+const HIT_HANDLE_PX = 9;
+
+function pointToDrawing(
+  chart: IChartApi,
+  series: ISeriesApi<"Candlestick"> | ISeriesApi<"Line">,
+  bars: OhlcvBar[],
+  x: number,
+  y: number,
+): DrawingPoint | null {
+  const logical = chart.timeScale().coordinateToLogical(x);
+  const price = series.coordinateToPrice(y);
+  if (logical === null || price === null) {
+    return null;
+  }
+  const time = interpolateTime(bars, logical);
+  if (time === null) {
+    return null;
+  }
+  return { time, price };
+}
+
+function drawingToScreen(
+  chart: IChartApi,
+  series: ISeriesApi<"Candlestick"> | ISeriesApi<"Line">,
+  bars: OhlcvBar[],
+  point: DrawingPoint,
+): { x: number; y: number } | null {
+  const logical = timeToLogical(bars, point.time);
+  if (logical === null) {
+    return null;
+  }
+  const x = chart.timeScale().logicalToCoordinate(logical as Logical);
+  const y = series.priceToCoordinate(point.price);
+  if (x === null || y === null) {
+    return null;
+  }
+  return { x, y };
+}
+
+export function MarketChart({
+  bars,
+  chartType,
+  showGrid,
+  historyKey,
+  enabledIndicators,
+  exchangeId,
+  pairId,
+  timeframe,
+  loading = false,
+  historyRevision = 0,
+  visibleTimeRange = null,
+  historyLoading = false,
+  historyExhausted = false,
+  historyError = null,
+  onNeedOlderHistory,
+}: MarketChartProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const readyRef = useRef<Promise<IChartApi> | null>(null);
+  const libRef = useRef<ChartsModule | null>(null);
+  const priceSeriesRef = useRef<ISeriesApi<"Candlestick"> | ISeriesApi<"Line"> | null>(null);
+  const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const indicatorSeriesRef = useRef<Map<string, ISeriesApi<"Line">>>(new Map());
+  const paneSeriesRef = useRef<Map<string, ISeriesApi<"Line"> | ISeriesApi<"Histogram">>>(new Map());
+  const barsRef = useRef(bars);
+  const appliedHistoryKeyRef = useRef<string | null>(null);
+  const appliedChartTypeRef = useRef<ChartType | null>(null);
+  const appliedIndicatorHistoryKeyRef = useRef<string | null>(null);
+  const appliedPaneLayoutRef = useRef<string | null>(null);
+  const appliedHistoryRevisionRef = useRef(0);
+  const appliedFirstTimeRef = useRef<number | null>(null);
+  const appliedIndicatorRevisionRef = useRef(0);
+  const appliedPaneRevisionRef = useRef(0);
+  const appliedVisibleRangeKeyRef = useRef<string | null>(null);
+  const onNeedOlderHistoryRef = useRef(onNeedOlderHistory);
+  const historyLoadingRef = useRef(historyLoading);
+  const historyExhaustedRef = useRef(historyExhausted);
+  const historyErrorRef = useRef(historyError);
+  const historyKeyRef = useRef(historyKey);
+  const timeframeRef = useRef(timeframe);
+  const requestedHistoryKeyRef = useRef<string | null>(null);
+  const retryAfterErrorRef = useRef(false);
+  const leftEdgeActiveRef = useRef(false);
+  const [trackedBars, setTrackedBars] = useState(bars);
+  const [hover, setHover] = useState<OhlcvBar | null>(null);
+  const drawingKey = `${exchangeId}:${pairId}:${timeframe}`;
+  const [trackedDrawingKey, setTrackedDrawingKey] = useState(drawingKey);
+  const [drawings, setDrawings] = useState<ChartDrawing[]>([]);
+  const [tool, setTool] = useState<DrawingTool>("cursor");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [trendStart, setTrendStart] = useState<DrawingPoint | null>(null);
+  const [previewPoint, setPreviewPoint] = useState<DrawingPoint | null>(null);
+  const [seriesEpoch, setSeriesEpoch] = useState(0);
+  const drawingsRef = useRef(drawings);
+  const toolRef = useRef(tool);
+  const selectedIdRef = useRef(selectedId);
+  const trendStartRef = useRef(trendStart);
+  const dragRef = useRef<DragState | null>(null);
+  const priceLinesRef = useRef<Map<string, IPriceLine>>(new Map());
+  const primitiveRef = useRef<TrendlinePrimitive | null>(null);
+
+  const indicatorSeriesKey = `${historyKey}:${historyRevision}`;
+  const [indicatorCache, setIndicatorCache] = useState<IndicatorSeriesState | null>(null);
+  const indicatorStep = useMemo(
+    () => nextIndicatorSeries(indicatorCache, bars, enabledIndicators, indicatorSeriesKey),
+    [bars, enabledIndicators, indicatorCache, indicatorSeriesKey],
+  );
+  if (indicatorStep.state !== indicatorCache) {
+    setIndicatorCache(indicatorStep.state);
+  }
+  const overlaySeries = useMemo(
+    () =>
+      indicatorStep.series.series.filter(
+        (item) => item.placement === "overlay" && item.kind === "line",
+      ),
+    [indicatorStep.series],
+  );
+  const paneResults = indicatorStep.series.panes;
+  const paneLayoutKey = `${paneIndicatorSpecs()
+    .map((indicator) => (enabledIndicators[indicator.id] ? indicator.id : "off"))
+    .join(":")}:${historyKey}`;
+  const visibleRangeKey = visibleTimeRange
+    ? `${historyKey}:${visibleTimeRange.from}:${visibleTimeRange.to}`
+    : null;
+  const barsTimeKey = chartBarsTimeKey(bars);
+  const visibleTimeRangeRef = useRef(visibleTimeRange);
+
+  if (trackedBars !== bars) {
+    setTrackedBars(bars);
+    if (hover && bars[bars.length - 1]?.time !== hover.time) {
+      setHover(null);
+    }
+  }
+
+  if (trackedDrawingKey !== drawingKey) {
+    setTrackedDrawingKey(drawingKey);
+    setDrawings([]);
+    setSelectedId(null);
+    setTrendStart(null);
+    setPreviewPoint(null);
+  }
+
+  const persistDrawings = (next: ChartDrawing[]) => {
+    setDrawings(next);
+    drawingsRef.current = next;
+    saveDrawings(exchangeId, pairId, timeframe, next);
+  };
+
+  const lastBar = bars[bars.length - 1];
+  const hoveredLive =
+    hover && lastBar && hover.time === lastBar.time ? lastBar : hover;
+  const activeBar = hoveredLive ?? lastBar;
+  const change = activeBar ? activeBar.close - activeBar.open : 0;
+  const changeTone = change >= 0 ? "text-[#089981]" : "text-[#f23645]";
+  const showLegend = !loading && bars.length > 0;
+  const activeBarTime = activeBar
+    ? formatChartCrosshairTime(activeBar.time, {
+        timeframe,
+        locale: typeof navigator === "undefined" ? "en-US" : navigator.language,
+      })
+    : null;
+
+  useEffect(() => {
+    barsRef.current = bars;
+  }, [bars]);
+
+  useEffect(() => {
+    timeframeRef.current = timeframe;
+  }, [timeframe]);
+
+  useEffect(() => {
+    visibleTimeRangeRef.current = visibleTimeRange;
+  }, [visibleTimeRange]);
+
+  useEffect(() => {
+    onNeedOlderHistoryRef.current = onNeedOlderHistory;
+  }, [onNeedOlderHistory]);
+
+  useEffect(() => {
+    historyLoadingRef.current = historyLoading;
+    historyExhaustedRef.current = historyExhausted;
+    historyErrorRef.current = historyError;
+    historyKeyRef.current = historyKey;
+  }, [historyError, historyExhausted, historyKey, historyLoading]);
+
+  useEffect(() => {
+    requestedHistoryKeyRef.current = null;
+    retryAfterErrorRef.current = false;
+    leftEdgeActiveRef.current = false;
+  }, [historyKey]);
+
+  useEffect(() => {
+    drawingsRef.current = drawings;
+    toolRef.current = tool;
+    selectedIdRef.current = selectedId;
+    trendStartRef.current = trendStart;
+  }, [drawings, selectedId, tool, trendStart]);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      setDrawings(loadDrawings(exchangeId, pairId, timeframe));
+      setSelectedId(null);
+      setTrendStart(null);
+      setPreviewPoint(null);
+      dragRef.current = null;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [drawingKey, exchangeId, pairId, timeframe]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) {
+      return;
+    }
+
+    let cancelled = false;
+    let chart: IChartApi | null = null;
+    let observer: ResizeObserver | null = null;
+    let resolveReady: (chart: IChartApi) => void = () => {};
+    let rejectReady: (reason?: unknown) => void = () => {};
+    const ready = new Promise<IChartApi>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    readyRef.current = ready;
+
+    const handleCrosshair = (param: MouseEventParams) => {
+      if (typeof param.time !== "number") {
+        setHover(null);
+        return;
+      }
+      const match = barsRef.current.find((bar) => bar.time === param.time);
+      setHover(match ?? null);
+    };
+
+    const handleResize = (entries: ResizeObserverEntry[]) => {
+      const entry = entries[0];
+      if (!entry || !chart) {
+        return;
+      }
+      const width = Math.floor(entry.contentRect.width);
+      const height = Math.floor(entry.contentRect.height);
+      if (width > 0 && height > 0) {
+        chart.resize(width, height);
+      }
+    };
+
+    void (async () => {
+      const lib = await import("lightweight-charts");
+      if (cancelled || !containerRef.current) {
+        return;
+      }
+
+      const { ColorType, CrosshairMode, createChart } = lib;
+      libRef.current = lib;
+      chart = createChart(container, {
+        width: container.clientWidth,
+        height: container.clientHeight,
+        autoSize: false,
+        layout: {
+          background: { type: ColorType.Solid, color: "#0b0e11" },
+          textColor: "#787b86",
+          fontSize: 11,
+          fontFamily: "ui-sans-serif, system-ui, sans-serif",
+          panes: {
+            separatorColor: "#2a2e39",
+            separatorHoverColor: "#434651",
+          },
+        },
+        grid: {
+          vertLines: { color: "#1e222d" },
+          horzLines: { color: "#1e222d" },
+        },
+        crosshair: {
+          mode: CrosshairMode.Normal,
+          vertLine: { color: "#4c525e", labelBackgroundColor: "#2a2e39" },
+          horzLine: { color: "#4c525e", labelBackgroundColor: "#2a2e39" },
+        },
+        rightPriceScale: {
+          borderColor: "#2a2e39",
+        },
+        localization: {
+          locale: navigator.language,
+          timeFormatter: (time: unknown) =>
+            formatChartCrosshairTime(time, {
+              timeframe: timeframeRef.current,
+              locale: navigator.language,
+            }) ?? "",
+        },
+        timeScale: {
+          borderColor: "#2a2e39",
+          rightOffset: 6,
+          timeVisible: true,
+          secondsVisible: false,
+          tickMarkFormatter: (time: unknown, tickMarkType: number, locale: string) =>
+            formatChartTickMark(time, tickMarkType, locale, {
+              timeframe: timeframeRef.current,
+            }),
+        },
+        handleScroll: true,
+        handleScale: true,
+      });
+      chartRef.current = chart;
+      chart.subscribeCrosshairMove(handleCrosshair);
+      chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+        if (!range || !onNeedOlderHistoryRef.current) {
+          return;
+        }
+        if (!shouldRequestOlderHistory(range, barsRef.current.length)) {
+          if (leftEdgeActiveRef.current && historyErrorRef.current) {
+            retryAfterErrorRef.current = true;
+          }
+          leftEdgeActiveRef.current = false;
+          requestedHistoryKeyRef.current = null;
+          return;
+        }
+
+        leftEdgeActiveRef.current = true;
+        const oldestTime = barsRef.current[0]?.time ?? null;
+        const requestKey = olderHistoryRequestKey(historyKeyRef.current, oldestTime);
+        if (
+          !canLoadOlderHistory({
+            loading: historyLoadingRef.current,
+            exhausted: historyExhaustedRef.current,
+            error: historyErrorRef.current,
+            oldestTime,
+            requestedOldestTime: requestedHistoryKeyRef.current === requestKey ? oldestTime : null,
+            retryAfterError: retryAfterErrorRef.current,
+          })
+        ) {
+          return;
+        }
+
+        requestedHistoryKeyRef.current = requestKey;
+        retryAfterErrorRef.current = false;
+        onNeedOlderHistoryRef.current();
+      });
+      resolveReady(chart);
+
+      observer = new ResizeObserver(handleResize);
+      observer.observe(container);
+      handleResize([
+        {
+          contentRect: container.getBoundingClientRect(),
+        } as ResizeObserverEntry,
+      ]);
+    })();
+
+    return () => {
+      cancelled = true;
+      observer?.disconnect();
+      if (chart) {
+        chart.unsubscribeCrosshairMove(handleCrosshair);
+        chart.remove();
+      } else {
+        rejectReady(new Error("Chart disposed before it was created."));
+      }
+      chartRef.current = null;
+      priceSeriesRef.current = null;
+      volumeSeriesRef.current = null;
+      priceLinesRef.current = new Map();
+      primitiveRef.current = null;
+      indicatorSeriesRef.current = new Map();
+      paneSeriesRef.current = new Map();
+      libRef.current = null;
+      readyRef.current = null;
+      appliedHistoryKeyRef.current = null;
+      appliedChartTypeRef.current = null;
+      appliedIndicatorHistoryKeyRef.current = null;
+      appliedPaneLayoutRef.current = null;
+      appliedHistoryRevisionRef.current = 0;
+      appliedFirstTimeRef.current = null;
+      appliedIndicatorRevisionRef.current = 0;
+      appliedPaneRevisionRef.current = 0;
+      appliedVisibleRangeKeyRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const pending = readyRef.current;
+    if (!pending) {
+      return;
+    }
+
+    let cancelled = false;
+
+    void pending
+      .then((chart) => {
+        if (cancelled || chartRef.current !== chart) {
+          return;
+        }
+        const lib = libRef.current;
+        if (!lib) {
+          return;
+        }
+
+        const needsFullReload =
+          appliedHistoryKeyRef.current !== historyKey ||
+          appliedChartTypeRef.current !== chartType ||
+          !priceSeriesRef.current ||
+          !volumeSeriesRef.current;
+        const historyExpanded = appliedHistoryRevisionRef.current !== historyRevision;
+
+        if (!needsFullReload && historyExpanded && priceSeriesRef.current && volumeSeriesRef.current) {
+          const previousRange = chart.timeScale().getVisibleLogicalRange();
+          const previousTimeRange = chart.timeScale().getVisibleRange();
+          const previousFirst = appliedFirstTimeRef.current;
+          volumeSeriesRef.current.setData(bars.map(volumePoint));
+          if (chartType === "candles") {
+            priceSeriesRef.current.setData(bars.map(candlePoint));
+          } else {
+            priceSeriesRef.current.setData(bars.map(linePoint));
+          }
+          const shift = prependShift(bars, previousFirst);
+          if (
+            previousTimeRange &&
+            typeof previousTimeRange.from === "number" &&
+            typeof previousTimeRange.to === "number"
+          ) {
+            chart.timeScale().setVisibleRange({
+              from: previousTimeRange.from as UTCTimestamp,
+              to: previousTimeRange.to as UTCTimestamp,
+            });
+          } else if (previousRange && shift > 0) {
+            chart.timeScale().setVisibleLogicalRange(shiftVisibleLogicalRange(previousRange, shift));
+          }
+          appliedHistoryRevisionRef.current = historyRevision;
+          appliedFirstTimeRef.current = bars[0]?.time ?? null;
+          const restoredRange = chart.timeScale().getVisibleLogicalRange();
+          const oldestTime = bars[0]?.time ?? null;
+          const requestKey = olderHistoryRequestKey(historyKey, oldestTime);
+          if (
+            onNeedOlderHistoryRef.current &&
+            shouldRequestOlderHistory(restoredRange, bars.length) &&
+            canLoadOlderHistory({
+              loading: false,
+              exhausted: historyExhaustedRef.current,
+              error: historyErrorRef.current,
+              oldestTime,
+              requestedOldestTime: requestedHistoryKeyRef.current === requestKey ? oldestTime : null,
+              retryAfterError: retryAfterErrorRef.current,
+            })
+          ) {
+            requestedHistoryKeyRef.current = requestKey;
+            retryAfterErrorRef.current = false;
+            onNeedOlderHistoryRef.current();
+          }
+          return;
+        }
+
+        if (!needsFullReload) {
+          const last = bars[bars.length - 1];
+          if (!last || !priceSeriesRef.current || !volumeSeriesRef.current) {
+            return;
+          }
+          volumeSeriesRef.current.update(volumePoint(last));
+          if (chartType === "candles") {
+            priceSeriesRef.current.update(candlePoint(last));
+          } else {
+            priceSeriesRef.current.update(linePoint(last));
+          }
+          appliedFirstTimeRef.current = bars[0]?.time ?? appliedFirstTimeRef.current;
+          return;
+        }
+
+        if (priceSeriesRef.current) {
+          chart.removeSeries(priceSeriesRef.current);
+          priceSeriesRef.current = null;
+          priceLinesRef.current = new Map();
+          primitiveRef.current = null;
+        }
+        if (volumeSeriesRef.current) {
+          chart.removeSeries(volumeSeriesRef.current);
+          volumeSeriesRef.current = null;
+        }
+
+        if (bars.length === 0) {
+          appliedHistoryKeyRef.current = historyKey;
+          appliedChartTypeRef.current = chartType;
+          return;
+        }
+
+        const volumeSeries = chart.addSeries(lib.HistogramSeries, {
+          priceScaleId: "volume",
+          priceFormat: { type: "volume" },
+          priceLineVisible: false,
+          lastValueVisible: false,
+        });
+        volumeSeries.setData(bars.map(volumePoint));
+        volumeSeriesRef.current = volumeSeries;
+
+        const priceSeries =
+          chartType === "candles"
+            ? chart.addSeries(lib.CandlestickSeries, {
+                upColor: UP,
+                downColor: DOWN,
+                borderUpColor: UP,
+                borderDownColor: DOWN,
+                wickUpColor: UP,
+                wickDownColor: DOWN,
+              })
+            : chart.addSeries(lib.LineSeries, {
+                color: "#f0b90b",
+                lineWidth: 2,
+                priceLineColor: "#f0b90b",
+              });
+
+        if (chartType === "candles") {
+          priceSeries.setData(bars.map(candlePoint));
+        } else {
+          priceSeries.setData(bars.map(linePoint));
+        }
+        priceSeriesRef.current = priceSeries;
+        setSeriesEpoch((value) => value + 1);
+
+        chart.priceScale("right").applyOptions({
+          scaleMargins: { top: 0.08, bottom: 0.24 },
+          borderColor: "#2a2e39",
+        });
+        chart.priceScale("volume").applyOptions({
+          scaleMargins: { top: 0.78, bottom: 0 },
+          borderVisible: false,
+        });
+        chart.timeScale().applyOptions({
+          timeVisible: bars.length > 1 && bars[1].time - bars[0].time < 86400,
+          secondsVisible: false,
+          rightOffset: 6,
+        });
+        chart.timeScale().fitContent();
+        const range = visibleTimeRangeRef.current;
+        if (range) {
+          chart.timeScale().setVisibleRange({
+            from: range.from as UTCTimestamp,
+            to: range.to as UTCTimestamp,
+          });
+          appliedVisibleRangeKeyRef.current = `${historyKey}:${range.from}:${range.to}`;
+        }
+        appliedHistoryKeyRef.current = historyKey;
+        appliedChartTypeRef.current = chartType;
+        appliedHistoryRevisionRef.current = historyRevision;
+        appliedFirstTimeRef.current = bars[0]?.time ?? null;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [bars, chartType, historyKey, historyRevision, visibleRangeKey]);
+
+  useEffect(() => {
+    const pending = readyRef.current;
+    if (!pending) {
+      return;
+    }
+
+    let cancelled = false;
+
+    void pending
+      .then((chart) => {
+        if (cancelled || chartRef.current !== chart) {
+          return;
+        }
+        const lib = libRef.current;
+        if (!lib) {
+          return;
+        }
+
+        const needsFullReload =
+          appliedIndicatorHistoryKeyRef.current !== historyKey ||
+          appliedIndicatorRevisionRef.current !== historyRevision;
+
+        const activeOverlayIds = new Set(overlaySeries.map((item) => item.id));
+        for (const [id, series] of indicatorSeriesRef.current) {
+          if (!activeOverlayIds.has(id)) {
+            chart.removeSeries(series);
+            indicatorSeriesRef.current.delete(id);
+          }
+        }
+
+        for (const output of overlaySeries) {
+          const existing = indicatorSeriesRef.current.get(output.id);
+          const series =
+            existing ??
+            chart.addSeries(lib.LineSeries, {
+              color: output.color,
+              lineWidth: 2,
+              priceScaleId: "right",
+              priceLineVisible: false,
+              lastValueVisible: true,
+              crosshairMarkerVisible: false,
+              title: output.label,
+            });
+          indicatorSeriesRef.current.set(output.id, series);
+
+          if (needsFullReload || !existing) {
+            series.setData(output.points.map(indicatorLinePoint));
+            continue;
+          }
+
+          const last = output.points[output.points.length - 1];
+          if (last) {
+            series.update(indicatorLinePoint(last));
+          }
+        }
+
+        appliedIndicatorHistoryKeyRef.current = historyKey;
+        appliedIndicatorRevisionRef.current = historyRevision;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [enabledIndicators, historyKey, historyRevision, overlaySeries]);
+
+  useEffect(() => {
+    const pending = readyRef.current;
+    if (!pending) {
+      return;
+    }
+
+    let cancelled = false;
+
+    void pending
+      .then((chart) => {
+        if (cancelled || chartRef.current !== chart) {
+          return;
+        }
+        const lib = libRef.current;
+        if (!lib) {
+          return;
+        }
+
+        const rebuild = appliedPaneLayoutRef.current !== paneLayoutKey;
+
+        const clearPaneSeries = () => {
+          for (const series of paneSeriesRef.current.values()) {
+            chart.removeSeries(series);
+          }
+          paneSeriesRef.current.clear();
+        };
+
+        const paneSeriesInRenderOrder = (series: IndicatorOutputSeries[]) => [
+          ...series.filter((item) => item.kind === "histogram"),
+          ...series.filter((item) => item.kind === "line"),
+        ];
+
+        if (rebuild) {
+          clearPaneSeries();
+          while (chart.panes().length > 1) {
+            chart.removePane(chart.panes().length - 1);
+          }
+
+          let nextPane = 1;
+          for (const pane of paneResults) {
+            chart.addPane();
+            let hostSeries: ISeriesApi<"Line"> | null = null;
+            for (const output of paneSeriesInRenderOrder(pane.series)) {
+              if (output.kind === "histogram") {
+                const histogramSeries = chart.addSeries(
+                  lib.HistogramSeries,
+                  {
+                    priceLineVisible: false,
+                    lastValueVisible: false,
+                    title: output.label,
+                  },
+                  nextPane,
+                );
+                histogramSeries.setData(output.points.map(histogramPoint));
+                paneSeriesRef.current.set(output.id, histogramSeries);
+                continue;
+              }
+
+              const scale = pane.scale;
+              const lineSeries = chart.addSeries(
+                lib.LineSeries,
+                {
+                  color: output.color,
+                  lineWidth: 2,
+                  priceLineVisible: false,
+                  lastValueVisible: true,
+                  title: output.label,
+                  ...(scale
+                    ? {
+                        autoscaleInfoProvider: () => ({
+                          priceRange: { minValue: scale.min, maxValue: scale.max },
+                        }),
+                      }
+                    : {}),
+                },
+                nextPane,
+              );
+              lineSeries.setData(output.points.map(indicatorLinePoint));
+              paneSeriesRef.current.set(output.id, lineSeries);
+              hostSeries ??= lineSeries;
+            }
+            if (hostSeries) {
+              for (const line of pane.referenceLines) {
+                hostSeries.createPriceLine({
+                  price: line.price,
+                  color: line.color,
+                  lineWidth: 1,
+                  lineStyle: lib.LineStyle.Dashed,
+                  axisLabelVisible: true,
+                  title: line.title,
+                });
+              }
+            }
+            nextPane += 1;
+          }
+
+          const panes = chart.panes();
+          const stretch = paneStretchFactors(panes.length - 1);
+          panes[0]?.setStretchFactor(stretch.main);
+          for (let index = 1; index < panes.length; index += 1) {
+            panes[index]?.setStretchFactor(stretch.pane);
+          }
+          appliedPaneLayoutRef.current = paneLayoutKey;
+          appliedPaneRevisionRef.current = historyRevision;
+          return;
+        }
+
+        if (appliedPaneRevisionRef.current !== historyRevision) {
+          for (const pane of paneResults) {
+            for (const output of pane.series) {
+              const series = paneSeriesRef.current.get(output.id);
+              if (!series) {
+                continue;
+              }
+              if (output.kind === "histogram") {
+                (series as ISeriesApi<"Histogram">).setData(output.points.map(histogramPoint));
+              } else {
+                (series as ISeriesApi<"Line">).setData(output.points.map(indicatorLinePoint));
+              }
+            }
+          }
+          appliedPaneRevisionRef.current = historyRevision;
+          return;
+        }
+
+        for (const pane of paneResults) {
+          for (const output of pane.series) {
+            const series = paneSeriesRef.current.get(output.id);
+            if (!series) {
+              continue;
+            }
+            if (output.kind === "histogram") {
+              const last = output.points[output.points.length - 1];
+              if (last) {
+                (series as ISeriesApi<"Histogram">).update(histogramPoint(last));
+              }
+              continue;
+            }
+            const last = output.points[output.points.length - 1];
+            if (last) {
+              (series as ISeriesApi<"Line">).update(indicatorLinePoint(last));
+            }
+          }
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [historyRevision, paneLayoutKey, paneResults]);
+
+  useEffect(() => {
+    const pending = readyRef.current;
+    if (!pending) {
+      return;
+    }
+    let cancelled = false;
+    void pending
+      .then((chart) => {
+        if (cancelled || chartRef.current !== chart) {
+          return;
+        }
+        const line = showGrid ? "#1e222d" : "transparent";
+        chart.applyOptions({
+          grid: {
+            vertLines: { color: line },
+            horzLines: { color: line },
+          },
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showGrid]);
+
+  useEffect(() => {
+    const pending = readyRef.current;
+    if (!pending || !visibleRangeKey) {
+      return;
+    }
+    let cancelled = false;
+    void pending
+      .then((chart) => {
+        if (cancelled || chartRef.current !== chart || appliedVisibleRangeKeyRef.current === visibleRangeKey) {
+          return;
+        }
+        const range = visibleTimeRangeRef.current;
+        if (!range || barsRef.current.length === 0) {
+          return;
+        }
+        chart.timeScale().setVisibleRange({
+          from: range.from as UTCTimestamp,
+          to: range.to as UTCTimestamp,
+        });
+        appliedVisibleRangeKeyRef.current = visibleRangeKey;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [historyKey, visibleRangeKey]);
+
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) {
+      return;
+    }
+    const drawingActive = tool === "horizontal" || tool === "trend" || dragRef.current !== null;
+    chart.applyOptions({
+      handleScroll: !drawingActive,
+      handleScale: !drawingActive,
+    });
+  }, [tool, seriesEpoch]);
+
+  useEffect(() => {
+    const pending = readyRef.current;
+    if (!pending) {
+      return;
+    }
+    let cancelled = false;
+    void pending
+      .then((chart) => {
+        if (cancelled || chartRef.current !== chart) {
+          return;
+        }
+        const series = priceSeriesRef.current;
+        const lib = libRef.current;
+        if (!series || !lib) {
+          return;
+        }
+
+        const horizontals = drawings.filter((drawing) => drawing.type === "horizontal");
+        const existing = priceLinesRef.current;
+        for (const [id, line] of existing) {
+          if (!horizontals.some((drawing) => drawing.id === id)) {
+            series.removePriceLine(line);
+            existing.delete(id);
+          }
+        }
+        for (const drawing of horizontals) {
+          const selected = drawing.id === selectedId;
+          const current = existing.get(drawing.id);
+          if (current) {
+            current.applyOptions({
+              price: drawing.price,
+              color: selected ? "#f0b90b" : "#5b8def",
+              lineWidth: selected ? 2 : 1,
+            });
+            continue;
+          }
+          existing.set(
+            drawing.id,
+            series.createPriceLine({
+              price: drawing.price,
+              color: selected ? "#f0b90b" : "#5b8def",
+              lineWidth: selected ? 2 : 1,
+              lineStyle: lib.LineStyle.Solid,
+              axisLabelVisible: true,
+              title: "",
+            }),
+          );
+        }
+
+        const primitive = primitiveRef.current ?? new TrendlinePrimitive();
+        if (!primitiveRef.current) {
+          series.attachPrimitive(primitive);
+          primitiveRef.current = primitive;
+        }
+        primitive.setState(
+          drawings.filter((drawing): drawing is TrendDrawing => drawing.type === "trend"),
+          selectedId,
+          tool === "trend" && trendStart && previewPoint ? { start: trendStart, end: previewPoint } : null,
+          barsRef.current,
+        );
+        primitive.setHorizontalPreview(tool === "horizontal" && previewPoint ? previewPoint.price : null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [barsTimeKey, drawings, previewPoint, selectedId, seriesEpoch, tool, trendStart]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.key === "Delete" || event.key === "Backspace") && selectedIdRef.current) {
+        persistDrawings(drawingsRef.current.filter((drawing) => drawing.id !== selectedIdRef.current));
+        setSelectedId(null);
+      }
+      if (event.key === "Escape") {
+        setTrendStart(null);
+        setPreviewPoint(null);
+        setTool("cursor");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+    // persistDrawings closes over the current chart identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exchangeId, pairId, timeframe]);
+
+  const localPoint = (event: React.PointerEvent<HTMLDivElement>) => {
+    const container = containerRef.current;
+    if (!container) {
+      return null;
+    }
+    const rect = container.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  };
+
+  const hitTest = (x: number, y: number): { id: string; handle: DragState["kind"] } | null => {
+    const chart = chartRef.current;
+    const series = priceSeriesRef.current;
+    if (!chart || !series) {
+      return null;
+    }
+    for (const drawing of [...drawingsRef.current].reverse()) {
+      if (drawing.type === "horizontal") {
+        const lineY = series.priceToCoordinate(drawing.price);
+        if (lineY !== null && Math.abs(lineY - y) <= HIT_LINE_PX) {
+          return { id: drawing.id, handle: "horizontal" };
+        }
+        continue;
+      }
+      const start = drawingToScreen(chart, series, barsRef.current, drawing.start);
+      const end = drawingToScreen(chart, series, barsRef.current, drawing.end);
+      if (!start || !end) {
+        continue;
+      }
+      if (Math.hypot(start.x - x, start.y - y) <= HIT_HANDLE_PX) {
+        return { id: drawing.id, handle: "trend-start" };
+      }
+      if (Math.hypot(end.x - x, end.y - y) <= HIT_HANDLE_PX) {
+        return { id: drawing.id, handle: "trend-end" };
+      }
+      if (distanceToSegment({ x, y }, start, end) <= HIT_LINE_PX) {
+        return { id: drawing.id, handle: "trend-move" };
+      }
+    }
+    return null;
+  };
+
+  const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    const chart = chartRef.current;
+    const series = priceSeriesRef.current;
+    const point = localPoint(event);
+    if (!chart || !series || !point) {
+      return;
+    }
+    const pane = chart.paneSize(0);
+    if (point.x < 0 || point.y < 0 || point.x > pane.width || point.y > pane.height) {
+      return;
+    }
+    const drawingPoint = pointToDrawing(chart, series, barsRef.current, point.x, point.y);
+    if (!drawingPoint) {
+      return;
+    }
+
+    if (tool === "horizontal") {
+      persistDrawings([
+        ...drawingsRef.current,
+        { id: createDrawingId(), type: "horizontal", price: drawingPoint.price },
+      ]);
+      setPreviewPoint(null);
+      return;
+    }
+
+    if (tool === "trend") {
+      if (!trendStartRef.current) {
+        setTrendStart(drawingPoint);
+        setPreviewPoint(drawingPoint);
+        return;
+      }
+      persistDrawings([
+        ...drawingsRef.current,
+        { id: createDrawingId(), type: "trend", start: trendStartRef.current, end: drawingPoint },
+      ]);
+      setTrendStart(null);
+      setPreviewPoint(null);
+      return;
+    }
+
+    if (tool === "select") {
+      const hit = hitTest(point.x, point.y);
+      if (!hit) {
+        setSelectedId(null);
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setSelectedId(hit.id);
+      const drawing = drawingsRef.current.find((item) => item.id === hit.id);
+      if (!drawing) {
+        return;
+      }
+      if (hit.handle === "trend-move" && drawing.type === "trend") {
+        dragRef.current = {
+          kind: "trend-move",
+          id: drawing.id,
+          origin: drawingPoint,
+          start: drawing.start,
+          end: drawing.end,
+        };
+      } else if (hit.handle === "horizontal") {
+        dragRef.current = { kind: "horizontal", id: drawing.id };
+      } else if (hit.handle === "trend-start") {
+        dragRef.current = { kind: "trend-start", id: drawing.id };
+      } else if (hit.handle === "trend-end") {
+        dragRef.current = { kind: "trend-end", id: drawing.id };
+      }
+      chart.applyOptions({ handleScroll: false, handleScale: false });
+      event.currentTarget.setPointerCapture(event.pointerId);
+    }
+  };
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const chart = chartRef.current;
+    const series = priceSeriesRef.current;
+    const point = localPoint(event);
+    if (!chart || !series || !point) {
+      return;
+    }
+    const drawingPoint = pointToDrawing(chart, series, barsRef.current, point.x, point.y);
+    if (!drawingPoint) {
+      return;
+    }
+
+    if (tool === "horizontal" || (tool === "trend" && trendStartRef.current)) {
+      setPreviewPoint(drawingPoint);
+    }
+
+    const drag = dragRef.current;
+    if (!drag) {
+      return;
+    }
+    const next = drawingsRef.current.map((drawing) => {
+      if (drawing.id !== drag.id) {
+        return drawing;
+      }
+      if (drag.kind === "horizontal" && drawing.type === "horizontal") {
+        return { ...drawing, price: drawingPoint.price };
+      }
+      if (drawing.type !== "trend") {
+        return drawing;
+      }
+      if (drag.kind === "trend-start") {
+        return { ...drawing, start: drawingPoint };
+      }
+      if (drag.kind === "trend-end") {
+        return { ...drawing, end: drawingPoint };
+      }
+      if (drag.kind === "trend-move") {
+        const deltaTime = drawingPoint.time - drag.origin.time;
+        const deltaPrice = drawingPoint.price - drag.origin.price;
+        return {
+          ...drawing,
+          start: { time: drag.start.time + deltaTime, price: drag.start.price + deltaPrice },
+          end: { time: drag.end.time + deltaTime, price: drag.end.price + deltaPrice },
+        };
+      }
+      return drawing;
+    });
+    setDrawings(next);
+    drawingsRef.current = next;
+  };
+
+  const handlePointerUp = () => {
+    if (!dragRef.current) {
+      return;
+    }
+    dragRef.current = null;
+    saveDrawings(exchangeId, pairId, timeframe, drawingsRef.current);
+    const chart = chartRef.current;
+    if (chart) {
+      const drawingActive = tool === "horizontal" || tool === "trend";
+      chart.applyOptions({
+        handleScroll: !drawingActive,
+        handleScale: !drawingActive,
+      });
+    }
+  };
+
+  return (
+    <div
+      className="relative min-h-0 flex-1"
+      onPointerDownCapture={tool === "select" ? handlePointerDown : undefined}
+      onPointerMoveCapture={tool === "select" ? handlePointerMove : undefined}
+      onPointerUpCapture={tool === "select" ? handlePointerUp : undefined}
+    >
+      <div ref={containerRef} className="absolute inset-0" />
+      {tool === "horizontal" || tool === "trend" ? (
+        <div
+          className="absolute inset-0 z-10 cursor-crosshair"
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+        />
+      ) : null}
+      <ChartDrawingToolbar
+        tool={tool}
+        canDelete={selectedId !== null}
+        canClear={drawings.length > 0}
+        onTool={(next) => {
+          setTool(next);
+          setTrendStart(null);
+          setPreviewPoint(null);
+          if (next !== "select") {
+            setSelectedId(null);
+          }
+        }}
+        onDelete={() => {
+          if (!selectedId) {
+            return;
+          }
+          persistDrawings(drawings.filter((drawing) => drawing.id !== selectedId));
+          setSelectedId(null);
+        }}
+        onClear={() => {
+          if (drawings.length === 0) {
+            return;
+          }
+          if (window.confirm("Delete all drawings on this chart?")) {
+            persistDrawings([]);
+            setSelectedId(null);
+            setTrendStart(null);
+            setPreviewPoint(null);
+          }
+        }}
+      />
+      {activeBar ? (
+        <div className="pointer-events-none absolute top-2 left-12 z-10 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-[#787b86]">
+          {activeBarTime ? (
+            <span className="text-[#d1d4dc]">{activeBarTime}</span>
+          ) : null}
+          <span>
+            O <span className="text-[#d1d4dc]">{formatPrice(activeBar.open)}</span>
+          </span>
+          <span>
+            H <span className="text-[#d1d4dc]">{formatPrice(activeBar.high)}</span>
+          </span>
+          <span>
+            L <span className="text-[#d1d4dc]">{formatPrice(activeBar.low)}</span>
+          </span>
+          <span>
+            C <span className={changeTone}>{formatPrice(activeBar.close)}</span>
+          </span>
+          <span>
+            Vol <span className="text-[#d1d4dc]">{formatVolume(activeBar.volume)}</span>
+          </span>
+        </div>
+      ) : null}
+      {showLegend ? (
+        <div className="pointer-events-none absolute top-7 left-12 z-10 flex max-w-[calc(100%-7rem)] flex-wrap gap-x-3 gap-y-1 font-mono text-[11px]">
+          {overlaySeries.map((output) => {
+            const last = output.points[output.points.length - 1];
+            return (
+              <span key={output.id} style={{ color: output.color }}>
+                {output.label} <span>{formatMaybe(last?.value ?? null)}</span>
+              </span>
+            );
+          })}
+          {paneResults.map((pane) =>
+            pane.series.map((output) => {
+              const last = output.points[output.points.length - 1];
+              const value = last?.value ?? null;
+              if (output.kind === "histogram") {
+                return (
+                  <span
+                    key={output.id}
+                    className={((value ?? 0) >= 0 ? "text-[#089981]" : "text-[#f23645]")}
+                  >
+                    {output.label} {formatMaybe(value)}
+                  </span>
+                );
+              }
+              return (
+                <span key={output.id} style={{ color: output.color }}>
+                  {output.label} {formatMaybe(value)}
+                </span>
+              );
+            }),
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
