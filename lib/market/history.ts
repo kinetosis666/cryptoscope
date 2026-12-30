@@ -3,7 +3,7 @@ import {
   krakenHistoryLimitNote,
   KRAKEN_OHLC_COMMITTED_LIMIT as KRAKEN_COMMITTED_LIMIT,
 } from "./kraken-history";
-import type { OhlcvBar, Timeframe } from "../market-data";
+import { TIMEFRAMES, type OhlcvBar, type Timeframe } from "../market-data";
 
 type HistoryExchangeId = "binance" | "coinbase" | "kraken";
 
@@ -11,8 +11,10 @@ export const CHART_RANGES = ["1D", "1W", "1M", "3M", "6M", "1Y", "5Y", "MAX"] as
 
 export type ChartRangeId = (typeof CHART_RANGES)[number];
 
+export const CHART_RANGE_BUTTONS = ["1W", "1M", "3M", "6M", "1Y", "5Y", "MAX"] as const;
+
 export const CHART_RANGE_LABELS: Record<ChartRangeId, string> = {
-  "1D": "1D",
+  "1D": "24h",
   "1W": "1W",
   "1M": "1M",
   "3M": "3M",
@@ -22,11 +24,29 @@ export const CHART_RANGE_LABELS: Record<ChartRangeId, string> = {
   MAX: "Max",
 };
 
+export function visibleChartRangeLabels(): string[] {
+  return CHART_RANGE_BUTTONS.map((range) => CHART_RANGE_LABELS[range]);
+}
+
 export const BINANCE_KLINE_PAGE_SIZE = 1000;
+export const COINBASE_CANDLE_PAGE_SIZE = 350;
 export const KRAKEN_OHLC_COMMITTED_LIMIT = KRAKEN_COMMITTED_LIMIT;
+export const KRAKEN_OHLC_PAGE_SIZE = KRAKEN_COMMITTED_LIMIT + 1;
 export const MAX_HISTORY_PAGES = 30;
 export const HISTORY_PAGE_GAP_MS = 120;
 export const OLDER_HISTORY_EDGE_BARS = 10;
+export const CHART_RIGHT_OFFSET = 6;
+
+export const INITIAL_VISIBLE_BARS: Record<Timeframe, number> = {
+  "1m": 120,
+  "5m": 144,
+  "15m": 96,
+  "1h": 168,
+  "4h": 180,
+  "1D": 180,
+};
+
+export type ChartViewportAction = "reset-initial" | "preserve" | "update-last";
 
 const RANGE_SECONDS: Record<Exclude<ChartRangeId, "MAX">, number> = {
   "1D": 86400,
@@ -179,10 +199,17 @@ export function historyLimitNote(
       exhausted,
     });
   }
-  if (exchangeId === "coinbase") {
-    return "Coinbase currently shows the latest 350 candles. Older Coinbase history is not loaded yet.";
-  }
   return null;
+}
+
+export function historyPageSize(exchangeId: HistoryExchangeId): number {
+  if (exchangeId === "coinbase") {
+    return COINBASE_CANDLE_PAGE_SIZE;
+  }
+  if (exchangeId === "kraken") {
+    return KRAKEN_OHLC_PAGE_SIZE;
+  }
+  return BINANCE_KLINE_PAGE_SIZE;
 }
 
 export function historyEndNote(
@@ -297,4 +324,55 @@ export function visibleRangeForChart(
   }
   const from = Math.max(first.time, rangeStartTime(range, last.time));
   return { from, to: last.time };
+}
+
+export function isChartTimeframe(value: string): value is Timeframe {
+  return (TIMEFRAMES as readonly string[]).includes(value);
+}
+
+export function initialVisibleBarCount(timeframe: Timeframe, availableBars: number): number {
+  if (availableBars <= 0) {
+    return 0;
+  }
+  return Math.min(INITIAL_VISIBLE_BARS[timeframe], availableBars);
+}
+
+export function latestBarsLogicalRange(
+  barCount: number,
+  visibleBars: number,
+  rightOffset = CHART_RIGHT_OFFSET,
+): { from: number; to: number } | null {
+  if (barCount <= 0 || visibleBars <= 0) {
+    return null;
+  }
+  const visible = Math.min(visibleBars, barCount);
+  return {
+    from: Math.max(0, barCount - visible),
+    to: barCount - 1 + rightOffset,
+  };
+}
+
+export function initialVisibleLogicalRange(
+  barCount: number,
+  timeframe: string,
+  rightOffset = CHART_RIGHT_OFFSET,
+): { from: number; to: number } | null {
+  if (!isChartTimeframe(timeframe)) {
+    return null;
+  }
+  return latestBarsLogicalRange(barCount, initialVisibleBarCount(timeframe, barCount), rightOffset);
+}
+
+export function chartViewportAction(options: {
+  historyKeyChanged: boolean;
+  chartTypeChanged: boolean;
+  historyExpanded: boolean;
+}): ChartViewportAction {
+  if (options.historyKeyChanged || options.chartTypeChanged) {
+    return "reset-initial";
+  }
+  if (options.historyExpanded) {
+    return "preserve";
+  }
+  return "update-last";
 }

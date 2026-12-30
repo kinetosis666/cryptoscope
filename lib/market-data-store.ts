@@ -6,7 +6,7 @@ import {
 } from "./market/market-data-session";
 import { getExchange } from "./market/registry";
 import type { ExchangeId, MarketPair } from "./market/types";
-import type { Timeframe } from "./market-data";
+import { normalizeTimeframe, type Timeframe } from "./market-data";
 
 export type MarketTickerSnapshot = {
   price: number | null;
@@ -123,12 +123,12 @@ export function createMarketDataStore(): MarketDataStore {
     setTarget(nextExchangeId, nextPair, nextTimeframe) {
       exchangeId = nextExchangeId;
       pair = nextPair;
-      timeframe = nextTimeframe;
+      timeframe = normalizeTimeframe(nextTimeframe) ?? nextTimeframe;
       if (!session) {
         snapshot = EMPTY_MARKET_SNAPSHOT;
         bindSession();
       }
-      session?.setTarget(nextExchangeId, nextPair, nextTimeframe);
+      session?.setTarget(nextExchangeId, nextPair, timeframe);
       refreshVisible();
     },
     loadOlderHistory() {

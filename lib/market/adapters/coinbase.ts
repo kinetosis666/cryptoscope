@@ -12,6 +12,8 @@ import type { ExchangeAdapter, LiveConnection, MarketPair, Ticker24h } from "../
 
 const WS_URL = "wss://advanced-trade-ws.coinbase.com";
 
+const CANDLE_LIMIT = 350;
+
 const GRANULARITY: Record<Timeframe, string> = {
   "1m": "ONE_MINUTE",
   "5m": "FIVE_MINUTE",
@@ -81,6 +83,26 @@ export function normalizeCoinbaseCandle(row: unknown): OhlcvBar {
   });
 }
 
+async function fetchCoinbaseCandles(
+  pair: MarketPair,
+  timeframe: Timeframe,
+  start: number,
+  end: number,
+  signal?: AbortSignal,
+): Promise<OhlcvBar[]> {
+  const params = new URLSearchParams({
+    granularity: GRANULARITY[timeframe],
+    start: String(start),
+    end: String(end),
+    limit: String(CANDLE_LIMIT),
+  });
+  const payload = await fetchJson(proxyUrl(`products/${pair.nativeSymbol}/candles`, params), signal);
+  if (!payload || typeof payload !== "object" || !("candles" in payload) || !Array.isArray(payload.candles)) {
+    throw new Error("Unexpected Coinbase candles response.");
+  }
+  return sortCandles(payload.candles.map((row) => normalizeCoinbaseCandle(row)));
+}
+
 export const coinbaseAdapter: ExchangeAdapter = {
   id: "coinbase",
   name: "Coinbase",
@@ -138,18 +160,20 @@ export const coinbaseAdapter: ExchangeAdapter = {
   async fetchCandles(pair, timeframe, signal) {
     const interval = INTERVAL_SECONDS[timeframe];
     const end = Math.floor(Date.now() / 1000);
-    const start = end - interval * 350;
-    const params = new URLSearchParams({
-      granularity: GRANULARITY[timeframe],
-      start: String(start),
-      end: String(end),
-      limit: "350",
-    });
-    const payload = await fetchJson(proxyUrl(`products/${pair.nativeSymbol}/candles`, params), signal);
-    if (!payload || typeof payload !== "object" || !("candles" in payload) || !Array.isArray(payload.candles)) {
-      throw new Error("Unexpected Coinbase candles response.");
-    }
-    return sortCandles(payload.candles.map((row) => normalizeCoinbaseCandle(row)));
+    const start = end - interval * CANDLE_LIMIT;
+    return fetchCoinbaseCandles(pair, timeframe, start, end, signal);
+  },
+
+  async fetchOlderCandles(pair, timeframe, beforeTime, signal) {
+    const interval = INTERVAL_SECONDS[timeframe];
+    const end = beforeTime;
+    const start = end - interval * CANDLE_LIMIT;
+    const bars = await fetchCoinbaseCandles(pair, timeframe, start, end, signal);
+    const older = bars.filter((bar) => bar.time < beforeTime);
+    return {
+      bars: older,
+      exhausted: older.length === 0,
+    };
   },
 
   async fetchTicker(pair, signal) {

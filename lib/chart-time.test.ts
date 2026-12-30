@@ -120,6 +120,14 @@ test("daily candles keep the exchange UTC date even when local time is the previ
     "Dec 30, 2026",
   );
   assert.equal(
+    formatChartCrosshairTime(dailyOpen, {
+      timeZone: LOS_ANGELES,
+      timeframe: "1d",
+      locale: "en-US",
+    }),
+    "Dec 30, 2026",
+  );
+  assert.equal(
     formatChartTickMark(dailyOpen, CHART_TICK_MARK.Time, "en-US", {
       timeZone: VIENNA,
       timeframe: "1h",

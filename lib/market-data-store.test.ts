@@ -49,3 +49,10 @@ test("market data store restarts after dispose so a remount can set a new target
   assert.match(store.getSnapshot().historyKey, /binance:pending:5m/);
   store.dispose();
 });
+
+test("market data store normalizes the daily alias 1d to 1D", () => {
+  const store = createMarketDataStore();
+  store.setTarget("binance", null, "1d" as "1D");
+  assert.match(store.getSnapshot().historyKey, /binance:pending:1D/);
+  store.dispose();
+});

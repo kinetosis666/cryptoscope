@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { TIMEFRAMES, type Timeframe } from "../market-data.ts";
 import { binanceAdapter, normalizeBinanceKlineEvent, normalizeBinanceKlineRow } from "./adapters/binance.ts";
-import { normalizeCoinbaseCandle } from "./adapters/coinbase.ts";
-import { normalizeKrakenCandle, normalizeKrakenOhlcEvent, parseKrakenOhlcRows, readKrakenResult } from "./adapters/kraken.ts";
+import { coinbaseAdapter, normalizeCoinbaseCandle } from "./adapters/coinbase.ts";
+import { krakenAdapter, normalizeKrakenCandle, normalizeKrakenOhlcEvent, parseKrakenOhlcRows, readKrakenResult } from "./adapters/kraken.ts";
 import { formatMarketDataError, MarketDataError } from "./errors.ts";
 import { fetchJson } from "./http.ts";
 
@@ -204,4 +205,245 @@ test("market data errors distinguish network, HTTP, and invalid responses", asyn
     formatMarketDataError(new TypeError("Failed to fetch"), "fallback"),
     "Network error while loading market data. Check the connection and retry.",
   );
+});
+
+const BINANCE_INTERVAL: Record<Timeframe, string> = {
+  "1m": "1m",
+  "5m": "5m",
+  "15m": "15m",
+  "1h": "1h",
+  "4h": "4h",
+  "1D": "1d",
+};
+
+const KRAKEN_INTERVAL: Record<Timeframe, string> = {
+  "1m": "1",
+  "5m": "5",
+  "15m": "15",
+  "1h": "60",
+  "4h": "240",
+  "1D": "1440",
+};
+
+const COINBASE_GRANULARITY: Record<Timeframe, string> = {
+  "1m": "ONE_MINUTE",
+  "5m": "FIVE_MINUTE",
+  "15m": "FIFTEEN_MINUTE",
+  "1h": "ONE_HOUR",
+  "4h": "FOUR_HOUR",
+  "1D": "ONE_DAY",
+};
+
+const KRAKEN_PAIR = {
+  id: "BTC/USD",
+  base: "BTC",
+  quote: "USD",
+  nativeSymbol: "XBTUSD",
+  streamSymbol: "BTC/USD",
+};
+
+const COINBASE_PAIR = {
+  id: "BTC/USD",
+  base: "BTC",
+  quote: "USD",
+  nativeSymbol: "BTC-USD",
+  streamSymbol: "BTC-USD",
+};
+
+test("exchange candle requests use the selected timeframe interval", async () => {
+  const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    urls.push(url);
+    if (url.includes("binance") || url.includes("binance.vision")) {
+      return new Response(JSON.stringify([[1_700_000_000_000, "10", "12", "9", "11", "4"]]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("kraken.com")) {
+      return new Response(
+        JSON.stringify({
+          error: [],
+          result: { XXBTZUSD: [[1_700_000_000, "10", "12", "9", "11", "10.5", "8", 4]], last: 1_700_000_000 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        candles: [{ start: "1700000000", open: "10", high: "12", low: "9", close: "11", volume: "3" }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    for (const timeframe of TIMEFRAMES) {
+      urls.length = 0;
+      await binanceAdapter.fetchCandles(BTC_PAIR, timeframe);
+      assert.match(urls[0] ?? "", new RegExp(`interval=${BINANCE_INTERVAL[timeframe]}(?:&|$)`));
+
+      urls.length = 0;
+      await krakenAdapter.fetchCandles(KRAKEN_PAIR, timeframe);
+      assert.match(urls[0] ?? "", new RegExp(`interval=${KRAKEN_INTERVAL[timeframe]}(?:&|$)`));
+
+      urls.length = 0;
+      await coinbaseAdapter.fetchCandles(COINBASE_PAIR, timeframe);
+      assert.match(urls[0] ?? "", new RegExp(`granularity=${COINBASE_GRANULARITY[timeframe]}(?:&|$)`));
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+class FakeWebSocket {
+  static instances: FakeWebSocket[] = [];
+  url: string;
+  readyState = 0;
+  sent: string[] = [];
+  onopen: ((event?: unknown) => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onerror: ((event?: unknown) => void) | null = null;
+  onclose: ((event?: unknown) => void) | null = null;
+
+  constructor(url: string) {
+    this.url = url;
+    FakeWebSocket.instances.push(this);
+    queueMicrotask(() => {
+      this.readyState = 1;
+      this.onopen?.({});
+    });
+  }
+
+  send(data: string) {
+    this.sent.push(String(data));
+  }
+
+  close() {
+    this.readyState = 3;
+    this.onclose?.({});
+  }
+}
+
+test("live subscriptions renew with the selected timeframe", async () => {
+  const originalWebSocket = globalThis.WebSocket;
+  FakeWebSocket.instances = [];
+  globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+
+  const handlers = {
+    onCandle() {},
+    onOpen() {},
+    onClose() {},
+    onError() {},
+  };
+
+  try {
+    for (const timeframe of TIMEFRAMES) {
+      FakeWebSocket.instances = [];
+      const first = binanceAdapter.connectLive(BTC_PAIR, timeframe, handlers);
+      await Promise.resolve();
+      assert.match(FakeWebSocket.instances[0]?.url ?? "", new RegExp(`@kline_${BINANCE_INTERVAL[timeframe]}$`));
+      first.close();
+
+      FakeWebSocket.instances = [];
+      const kraken = krakenAdapter.connectLive(KRAKEN_PAIR, timeframe, handlers);
+      await Promise.resolve();
+      const subscribe = JSON.parse(FakeWebSocket.instances[0]?.sent[0] ?? "{}") as {
+        params?: { interval?: number };
+      };
+      assert.equal(subscribe.params?.interval, Number(KRAKEN_INTERVAL[timeframe]));
+      kraken.close();
+    }
+
+    FakeWebSocket.instances = [];
+    const hourly = binanceAdapter.connectLive(BTC_PAIR, "1h", handlers);
+    await Promise.resolve();
+    hourly.close();
+    const minute = binanceAdapter.connectLive(BTC_PAIR, "1m", handlers);
+    await Promise.resolve();
+    assert.match(FakeWebSocket.instances[0]?.url ?? "", /@kline_1h$/);
+    assert.match(FakeWebSocket.instances[1]?.url ?? "", /@kline_1m$/);
+    minute.close();
+  } finally {
+    globalThis.WebSocket = originalWebSocket;
+  }
+});
+
+test("daily timeframe maps to each exchange API interval", async () => {
+  const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    urls.push(url);
+    if (url.includes("binance") || url.includes("binance.vision")) {
+      return new Response(JSON.stringify([[1_700_000_000_000, "10", "12", "9", "11", "4"]]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("kraken.com")) {
+      return new Response(
+        JSON.stringify({
+          error: [],
+          result: { XXBTZUSD: [[1_700_000_000, "10", "12", "9", "11", "10.5", "8", 4]], last: 1_700_000_000 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        candles: [{ start: "1700000000", open: "10", high: "12", low: "9", close: "11", volume: "3" }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    await binanceAdapter.fetchCandles(BTC_PAIR, "1D");
+    assert.match(urls[0] ?? "", /interval=1d(?:&|$)/);
+    assert.doesNotMatch(urls[0] ?? "", /interval=1D(?:&|$)/);
+
+    urls.length = 0;
+    await krakenAdapter.fetchCandles(KRAKEN_PAIR, "1D");
+    assert.match(urls[0] ?? "", /interval=1440(?:&|$)/);
+
+    urls.length = 0;
+    await coinbaseAdapter.fetchCandles(COINBASE_PAIR, "1D");
+    assert.match(urls[0] ?? "", /granularity=ONE_DAY(?:&|$)/);
+    assert.match(urls[0] ?? "", /limit=350(?:&|$)/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Coinbase older candles request the previous 350-bar window", async () => {
+  const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = (async (input) => {
+    urls.push(String(input));
+    return new Response(
+      JSON.stringify({
+        candles: [
+          { start: "1700086400", open: "10", high: "12", low: "9", close: "11", volume: "3" },
+          { start: "1700000000", open: "10", high: "12", low: "9", close: "12", volume: "3" },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const page = await coinbaseAdapter.fetchOlderCandles?.(COINBASE_PAIR, "1D", 1_700_086_400);
+    assert.equal(page?.bars.length, 1);
+    assert.equal(page?.bars[0]?.time, 1_700_000_000);
+    assert.equal(page?.exhausted, false);
+    assert.match(urls[0] ?? "", /granularity=ONE_DAY/);
+    assert.match(urls[0] ?? "", /end=1700086400/);
+    assert.match(urls[0] ?? "", /start=1669846400/);
+    assert.match(urls[0] ?? "", /limit=350/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

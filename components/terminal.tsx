@@ -13,8 +13,8 @@ import { chartMinHeightClass } from "@/lib/indicator-pane-layout";
 import { useIndicatorActivation } from "@/lib/use-indicator-activation";
 import { TIMEFRAMES, type ChartType, type Timeframe } from "@/lib/market-data";
 import {
+  CHART_RANGE_BUTTONS,
   CHART_RANGE_LABELS,
-  CHART_RANGES,
   timeframeForRange,
   type ChartRangeId,
 } from "@/lib/market/history";
@@ -396,8 +396,12 @@ export function Terminal() {
                 );
               })}
             </div>
-            <div className="flex items-center gap-0.5" role="group" aria-label="Chart range">
-              {CHART_RANGES.map((item) => {
+            <div
+              className="ml-1 flex items-center gap-0.5 border-l border-[#2a2e39] pl-2"
+              role="group"
+              aria-label="Chart range"
+            >
+              {CHART_RANGE_BUTTONS.map((item) => {
                 const selected = item === chartRange;
                 return (
                   <button

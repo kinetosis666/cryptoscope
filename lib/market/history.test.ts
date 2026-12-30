@@ -17,9 +17,18 @@ import {
   rangeStartTime,
   shiftVisibleLogicalRange,
   shouldRequestOlderHistory,
+  chartViewportAction,
+  initialVisibleBarCount,
+  initialVisibleLogicalRange,
+  latestBarsLogicalRange,
   timeframeForRange,
+  visibleChartRangeLabels,
   visibleRangeForChart,
+  CHART_RANGE_BUTTONS,
+  CHART_RANGE_LABELS,
+  historyPageSize,
 } from "./history.ts";
+import { TIMEFRAMES, normalizeTimeframe } from "../market-data.ts";
 
 function bar(time: number, close = 1) {
   return normalizeCandle({
@@ -64,6 +73,28 @@ test("sequential older pages merge in chronological order", () => {
     [100, 200, 300, 400, 500, 600],
   );
   assert.equal(merged.find((item) => item.time === 500)?.close, 5);
+});
+
+test("timeframe list stays unique and maps the daily alias to 1D", () => {
+  assert.deepEqual([...TIMEFRAMES], ["1m", "5m", "15m", "1h", "4h", "1D"]);
+  assert.equal(new Set(TIMEFRAMES).size, TIMEFRAMES.length);
+  assert.equal((TIMEFRAMES as readonly string[]).includes("1d"), false);
+  assert.equal(normalizeTimeframe("1d"), "1D");
+  assert.equal(normalizeTimeframe("1D"), "1D");
+  assert.equal(normalizeTimeframe("1h"), "1h");
+  assert.equal(normalizeTimeframe("1w"), null);
+  assert.equal(CHART_RANGE_LABELS["1D"], "24h");
+  assert.deepEqual([...CHART_RANGE_BUTTONS], ["1W", "1M", "3M", "6M", "1Y", "5Y", "MAX"]);
+  assert.deepEqual(visibleChartRangeLabels(), ["1W", "1M", "3M", "6M", "1Y", "5Y", "Max"]);
+  assert.equal(visibleChartRangeLabels().includes("1D"), false);
+  assert.equal(visibleChartRangeLabels().includes("24h"), false);
+  assert.equal(visibleChartRangeLabels().includes("24Std."), false);
+  for (const label of visibleChartRangeLabels()) {
+    assert.equal((TIMEFRAMES as readonly string[]).includes(label), false);
+  }
+  assert.equal(historyPageSize("binance"), 1000);
+  assert.equal(historyPageSize("coinbase"), 350);
+  assert.equal(historyPageSize("kraken"), 721);
 });
 
 test("range mapping uses larger candles for longer windows", () => {
@@ -191,6 +222,75 @@ test("visibleRangeForChart stays the same when only the last candle OHLC changes
   assert.notDeepEqual(
     visibleRangeForChart([...updated, bar(400, 12)], "1D"),
     visibleRangeForChart(bars, "1D"),
+  );
+});
+
+test("initial visible bars stay readable for each timeframe and never exceed loaded candles", () => {
+  assert.equal(initialVisibleBarCount("1m", 1000), 120);
+  assert.equal(initialVisibleBarCount("5m", 1000), 144);
+  assert.equal(initialVisibleBarCount("15m", 1000), 96);
+  assert.equal(initialVisibleBarCount("1h", 1000), 168);
+  assert.equal(initialVisibleBarCount("4h", 721), 180);
+  assert.equal(initialVisibleBarCount("1D", 350), 180);
+  assert.equal(initialVisibleBarCount("1m", 40), 40);
+  assert.equal(initialVisibleBarCount("1h", 0), 0);
+
+  for (const timeframe of TIMEFRAMES) {
+    const visible = initialVisibleBarCount(timeframe, 1000);
+    assert.ok(visible < 1000, `${timeframe} should not open on the full API page`);
+    assert.ok(visible >= 90, `${timeframe} should keep enough candles to read the series`);
+  }
+});
+
+test("initial logical range shows the latest candles for short timeframes", () => {
+  const oneMinute = initialVisibleLogicalRange(1000, "1m");
+  const fiveMinute = initialVisibleLogicalRange(1000, "5m");
+  const fifteenMinute = initialVisibleLogicalRange(350, "15m");
+
+  assert.deepEqual(oneMinute, { from: 880, to: 1005 });
+  assert.deepEqual(fiveMinute, { from: 856, to: 1005 });
+  assert.deepEqual(fifteenMinute, { from: 254, to: 355 });
+  assert.deepEqual(latestBarsLogicalRange(40, 120), { from: 0, to: 45 });
+  assert.equal(initialVisibleLogicalRange(1000, "2h"), null);
+});
+
+test("timeframe switches reopen on the latest readable candle window", () => {
+  const switches = [
+    ["1m", "5m"],
+    ["15m", "1h"],
+    ["4h", "1D"],
+    ["1D", "1m"],
+  ] as const;
+
+  for (const [, timeframe] of switches) {
+    const range = initialVisibleLogicalRange(1000, timeframe);
+    const visible = initialVisibleBarCount(timeframe, 1000);
+    assert.deepEqual(range, { from: 1000 - visible, to: 1005 });
+    assert.equal(visible, initialVisibleBarCount(timeframe, 1000));
+  }
+
+  assert.deepEqual(initialVisibleLogicalRange(1000, "5m"), { from: 856, to: 1005 });
+  assert.deepEqual(initialVisibleLogicalRange(1000, "1h"), { from: 832, to: 1005 });
+  assert.deepEqual(initialVisibleLogicalRange(1000, "1D"), { from: 820, to: 1005 });
+  assert.deepEqual(initialVisibleLogicalRange(1000, "1m"), { from: 880, to: 1005 });
+});
+
+test("viewport resets only for a new history key or chart type", () => {
+  assert.equal(
+    chartViewportAction({ historyKeyChanged: true, chartTypeChanged: false, historyExpanded: false }),
+    "reset-initial",
+  );
+  assert.equal(
+    chartViewportAction({ historyKeyChanged: false, chartTypeChanged: true, historyExpanded: false }),
+    "reset-initial",
+  );
+  assert.equal(
+    chartViewportAction({ historyKeyChanged: false, chartTypeChanged: false, historyExpanded: true }),
+    "preserve",
+  );
+  assert.equal(
+    chartViewportAction({ historyKeyChanged: false, chartTypeChanged: false, historyExpanded: false }),
+    "update-last",
   );
 });
 

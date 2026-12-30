@@ -71,6 +71,7 @@ type FakeExchange = ExchangeAdapter & {
   candleCalls: Array<{ pairId: string; timeframe: Timeframe }>;
   liveConnections: number;
   liveCloses: number;
+  liveTimeframes: Timeframe[];
   handlers: LiveHandlers | null;
   olderImpl: (
     pair: MarketPair,
@@ -90,6 +91,7 @@ function createFakeExchange(id: ExchangeAdapter["id"] = "binance"): FakeExchange
     candleCalls: [],
     liveConnections: 0,
     liveCloses: 0,
+    liveTimeframes: [],
     handlers: null,
     candlesImpl: async () => page(60_000, 1000, 4),
     olderImpl: async () => ({ bars: [], exhausted: true }),
@@ -116,8 +118,9 @@ function createFakeExchange(id: ExchangeAdapter["id"] = "binance"): FakeExchange
     connectTickers() {
       return { close() {} };
     },
-    connectLive(_pair, _timeframe, handlers) {
+    connectLive(_pair, timeframe, handlers) {
       exchange.liveConnections += 1;
+      exchange.liveTimeframes.push(timeframe);
       exchange.handlers = handlers;
       handlers.onOpen();
       return {
@@ -130,6 +133,10 @@ function createFakeExchange(id: ExchangeAdapter["id"] = "binance"): FakeExchange
 
   if (id === "kraken") {
     delete exchange.fetchOlderCandles;
+  }
+  if (id === "coinbase") {
+    exchange.name = "Coinbase";
+    exchange.candlesImpl = async () => page(60_000, 350, 4);
   }
 
   return exchange;
@@ -305,6 +312,82 @@ test("reconnect keeps older history and merges the latest REST page without dupl
   await session.ensureHistoryFrom(0);
   assert.equal(exchange.olderCalls.length, olderCalls);
   assert.equal(exchange.liveConnections, 2);
+  session.dispose();
+});
+
+test("timeframe-only change reloads candles and renews the live subscription", async () => {
+  const exchange = createFakeExchange();
+  exchange.candlesImpl = async (_pair, timeframe) => page(timeframe === "1m" ? 90_000 : 60_000, 8, 4);
+
+  const session = createSession(exchange);
+  session.setTarget("binance", BTC, "1h");
+  await waitFor(() => session.getSnapshot().loading === false && session.getSnapshot().bars[0]?.time === 60_000);
+
+  session.setTarget("binance", BTC, "1m");
+  await waitFor(() => session.getSnapshot().loading === false && session.getSnapshot().bars[0]?.time === 90_000);
+
+  assert.deepEqual(
+    exchange.candleCalls.map((call) => call.timeframe),
+    ["1h", "1m"],
+  );
+  assert.deepEqual(exchange.liveTimeframes, ["1h", "1m"]);
+  assert.equal(exchange.liveCloses, 1);
+  assert.equal(exchange.liveConnections, 2);
+  assert.equal(session.getSnapshot().historyKey, "binance:BTCUSDT:1m");
+  session.dispose();
+});
+
+test("session loads every canonical timeframe including 1D", async () => {
+  const exchange = createFakeExchange();
+  exchange.candlesImpl = async (_pair, timeframe) => page(timeframe === "1D" ? 86_400 : 60_000, 8, 4);
+  const session = createSession(exchange);
+
+  for (const timeframe of ["1m", "5m", "15m", "1h", "4h", "1D"] as const) {
+    session.setTarget("binance", BTC, timeframe);
+    await waitFor(
+      () =>
+        session.getSnapshot().loading === false &&
+        session.getSnapshot().historyKey === `binance:BTCUSDT:${timeframe}`,
+    );
+    assert.equal(exchange.candleCalls.at(-1)?.timeframe, timeframe);
+    assert.equal(exchange.liveTimeframes.at(-1), timeframe);
+  }
+
+  session.setTarget("binance", BTC, "1d" as "1D");
+  await waitFor(() => session.getSnapshot().historyKey === "binance:BTCUSDT:1D");
+  assert.equal(exchange.candleCalls.at(-1)?.timeframe, "1D");
+  session.dispose();
+});
+
+test("Coinbase keeps a short first page open for older history", async () => {
+  const exchange = createFakeExchange("coinbase");
+  exchange.candlesImpl = async () => page(60_000, 348, 4);
+  exchange.olderImpl = async () => ({ bars: page(0, 350, 3), exhausted: false });
+
+  const session = createSession(exchange);
+  session.setTarget("coinbase", BTC, "1h");
+  await waitFor(() => session.getSnapshot().loading === false && session.getSnapshot().bars.length === 348);
+
+  assert.equal(session.getSnapshot().historyExhausted, false);
+  await session.loadOlderHistory();
+  assert.equal(exchange.olderCalls.length, 1);
+  assert.equal(session.getSnapshot().bars[0]?.time, 0);
+  session.dispose();
+});
+
+test("Coinbase keeps a full 350-candle page open for older history", async () => {
+  const exchange = createFakeExchange("coinbase");
+  exchange.olderImpl = async () => ({ bars: page(0, 350, 3), exhausted: false });
+
+  const session = createSession(exchange);
+  session.setTarget("coinbase", BTC, "1h");
+  await waitFor(() => session.getSnapshot().loading === false && session.getSnapshot().bars.length === 350);
+
+  assert.equal(session.getSnapshot().historyExhausted, false);
+  await session.loadOlderHistory();
+  assert.equal(exchange.olderCalls.length, 1);
+  assert.equal(session.getSnapshot().bars.length, 700);
+  assert.equal(session.getSnapshot().bars[0]?.time, 0);
   session.dispose();
 });
 

@@ -1,9 +1,9 @@
 import { applyCandleUpdate, applyTradeToCandles, changeFromOpen, sortCandles } from "./candles";
 import { formatMarketDataError } from "./errors";
 import {
-  BINANCE_KLINE_PAGE_SIZE,
   HISTORY_PAGE_GAP_MS,
   MAX_HISTORY_PAGES,
+  historyPageSize,
   chartHistoryKey,
   composeHistoryNote,
   inspectCandleSeries,
@@ -13,7 +13,7 @@ import {
   olderBarsBefore,
 } from "./history";
 import type { ExchangeAdapter, ExchangeId, LiveConnection, MarketPair } from "./types";
-import type { OhlcvBar, Timeframe } from "../market-data";
+import { normalizeTimeframe, type OhlcvBar, type Timeframe } from "../market-data";
 
 export type ConnectionStatus = "Connecting" | "Live" | "Disconnected";
 
@@ -524,7 +524,9 @@ export function createMarketDataSession(options: {
           ? true
           : isReconnect
             ? exhausted
-            : nextBars.length < BINANCE_KLINE_PAGE_SIZE;
+            : exchangeId === "coinbase"
+              ? nextBars.length === 0
+              : nextBars.length < historyPageSize(exchangeId);
         exhausted = nextExhausted;
 
         const last = nextBars[nextBars.length - 1];
@@ -586,7 +588,7 @@ export function createMarketDataSession(options: {
       }
       exchangeId = nextExchangeId;
       pair = nextPair;
-      timeframe = nextTimeframe;
+      timeframe = normalizeTimeframe(nextTimeframe) ?? nextTimeframe;
       startTarget();
     },
     loadOlderHistory,

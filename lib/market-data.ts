@@ -1,6 +1,11 @@
 export const TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1D"] as const;
 
 export type Timeframe = (typeof TIMEFRAMES)[number];
+
+export function normalizeTimeframe(value: string): Timeframe | null {
+  const canonical = value === "1d" ? "1D" : value;
+  return (TIMEFRAMES as readonly string[]).includes(canonical) ? (canonical as Timeframe) : null;
+}
 export type ChartType = "candles" | "line";
 export type MarketSymbol = "BTC" | "ETH" | "SOL";
 
