@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { IChartApi, IPriceLine, ISeriesApi, Logical, MouseEventParams, UTCTimestamp } from "lightweight-charts";
 import { ChartDrawingToolbar } from "@/components/chart-drawing-toolbar";
+import { enableMainChartAutoScale } from "@/lib/chart-autoscale";
 import {
   chartBarsTimeKey,
   createDrawingId,
@@ -31,6 +32,9 @@ import {
 } from "@/lib/indicators";
 import {
   canLoadOlderHistory,
+  CHART_RIGHT_OFFSET,
+  chartViewportAction,
+  initialVisibleLogicalRange,
   olderHistoryRequestKey,
   prependShift,
   shiftVisibleLogicalRange,
@@ -210,6 +214,7 @@ export function MarketChart({
   const [trendStart, setTrendStart] = useState<DrawingPoint | null>(null);
   const [previewPoint, setPreviewPoint] = useState<DrawingPoint | null>(null);
   const [seriesEpoch, setSeriesEpoch] = useState(0);
+  const [priceScaleWidth, setPriceScaleWidth] = useState(0);
   const drawingsRef = useRef(drawings);
   const toolRef = useRef(tool);
   const selectedIdRef = useRef(selectedId);
@@ -361,6 +366,7 @@ export function MarketChart({
       const height = Math.floor(entry.contentRect.height);
       if (width > 0 && height > 0) {
         chart.resize(width, height);
+        setPriceScaleWidth(chart.priceScale("right").width());
       }
     };
 
@@ -513,12 +519,16 @@ export function MarketChart({
           return;
         }
 
-        const needsFullReload =
-          appliedHistoryKeyRef.current !== historyKey ||
-          appliedChartTypeRef.current !== chartType ||
-          !priceSeriesRef.current ||
-          !volumeSeriesRef.current;
-        const historyExpanded = appliedHistoryRevisionRef.current !== historyRevision;
+        const viewportAction = chartViewportAction({
+          historyKeyChanged:
+            appliedHistoryKeyRef.current !== historyKey ||
+            !priceSeriesRef.current ||
+            !volumeSeriesRef.current,
+          chartTypeChanged: appliedChartTypeRef.current !== chartType,
+          historyExpanded: appliedHistoryRevisionRef.current !== historyRevision,
+        });
+        const needsFullReload = viewportAction === "reset-initial";
+        const historyExpanded = viewportAction === "preserve";
 
         if (!needsFullReload && historyExpanded && priceSeriesRef.current && volumeSeriesRef.current) {
           const previousRange = chart.timeScale().getVisibleLogicalRange();
@@ -531,7 +541,9 @@ export function MarketChart({
             priceSeriesRef.current.setData(bars.map(linePoint));
           }
           const shift = prependShift(bars, previousFirst);
-          if (
+          if (previousRange && shift > 0) {
+            chart.timeScale().setVisibleLogicalRange(shiftVisibleLogicalRange(previousRange, shift));
+          } else if (
             previousTimeRange &&
             typeof previousTimeRange.from === "number" &&
             typeof previousTimeRange.to === "number"
@@ -540,8 +552,6 @@ export function MarketChart({
               from: previousTimeRange.from as UTCTimestamp,
               to: previousTimeRange.to as UTCTimestamp,
             });
-          } else if (previousRange && shift > 0) {
-            chart.timeScale().setVisibleLogicalRange(shiftVisibleLogicalRange(previousRange, shift));
           }
           appliedHistoryRevisionRef.current = historyRevision;
           appliedFirstTimeRef.current = bars[0]?.time ?? null;
@@ -632,28 +642,44 @@ export function MarketChart({
         priceSeriesRef.current = priceSeries;
         setSeriesEpoch((value) => value + 1);
 
-        chart.priceScale("right").applyOptions({
-          scaleMargins: { top: 0.08, bottom: 0.24 },
-          borderColor: "#2a2e39",
-        });
-        chart.priceScale("volume").applyOptions({
-          scaleMargins: { top: 0.78, bottom: 0 },
-          borderVisible: false,
-        });
-        chart.timeScale().applyOptions({
-          timeVisible: bars.length > 1 && bars[1].time - bars[0].time < 86400,
-          secondsVisible: false,
-          rightOffset: 6,
-        });
-        chart.timeScale().fitContent();
-        const range = visibleTimeRangeRef.current;
-        if (range) {
-          chart.timeScale().setVisibleRange({
-            from: range.from as UTCTimestamp,
-            to: range.to as UTCTimestamp,
+        const applyInitialViewport = () => {
+          chart.priceScale("right").applyOptions({
+            autoScale: true,
+            scaleMargins: { top: 0.08, bottom: 0.24 },
+            borderColor: "#2a2e39",
           });
-          appliedVisibleRangeKeyRef.current = `${historyKey}:${range.from}:${range.to}`;
-        }
+          chart.priceScale("volume").applyOptions({
+            scaleMargins: { top: 0.78, bottom: 0 },
+            borderVisible: false,
+          });
+          chart.timeScale().applyOptions({
+            timeVisible: bars.length > 1 && bars[1].time - bars[0].time < 86400,
+            secondsVisible: false,
+            rightOffset: CHART_RIGHT_OFFSET,
+          });
+          const range = visibleTimeRangeRef.current;
+          if (range) {
+            chart.timeScale().setVisibleRange({
+              from: range.from as UTCTimestamp,
+              to: range.to as UTCTimestamp,
+            });
+            appliedVisibleRangeKeyRef.current = `${historyKey}:${range.from}:${range.to}`;
+            return;
+          }
+          appliedVisibleRangeKeyRef.current = null;
+          const logicalRange = initialVisibleLogicalRange(bars.length, timeframe);
+          if (logicalRange) {
+            chart.timeScale().setVisibleLogicalRange(logicalRange);
+          } else {
+            chart.timeScale().fitContent();
+          }
+        };
+        applyInitialViewport();
+        window.requestAnimationFrame(() => {
+          if (!cancelled && chartRef.current === chart) {
+            applyInitialViewport();
+          }
+        });
         appliedHistoryKeyRef.current = historyKey;
         appliedChartTypeRef.current = chartType;
         appliedHistoryRevisionRef.current = historyRevision;
@@ -664,7 +690,7 @@ export function MarketChart({
     return () => {
       cancelled = true;
     };
-  }, [bars, chartType, historyKey, historyRevision, visibleRangeKey]);
+  }, [bars, chartType, historyKey, historyRevision, timeframe, visibleRangeKey]);
 
   useEffect(() => {
     const pending = readyRef.current;
@@ -946,6 +972,7 @@ export function MarketChart({
       handleScroll: !drawingActive,
       handleScale: !drawingActive,
     });
+    setPriceScaleWidth(chart.priceScale("right").width());
   }, [tool, seriesEpoch]);
 
   useEffect(() => {
@@ -1231,6 +1258,23 @@ export function MarketChart({
           onPointerUp={handlePointerUp}
         />
       ) : null}
+      <button
+        type="button"
+        title="Auto Scale"
+        aria-label="Auto Scale"
+        disabled={bars.length === 0}
+        onClick={() => {
+          const chart = chartRef.current;
+          if (!chart) {
+            return;
+          }
+          enableMainChartAutoScale(chart);
+        }}
+        style={{ right: Math.max(priceScaleWidth, 8) + 6 }}
+        className="absolute bottom-8 z-20 grid h-6 w-6 cursor-pointer place-items-center rounded-sm border border-[#2a2e39] bg-[#131722]/90 text-[11px] font-semibold text-[#787b86] hover:bg-[#1e222d] hover:text-[#d1d4dc] disabled:cursor-default disabled:opacity-40"
+      >
+        A
+      </button>
       <ChartDrawingToolbar
         tool={tool}
         canDelete={selectedId !== null}
