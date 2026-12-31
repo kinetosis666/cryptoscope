@@ -43,12 +43,39 @@ export function getWatchlistLiveServerSnapshot(): WatchlistLiveState {
 }
 
 export function publishWatchlistQuote(key: string, quote: WatchlistQuote): void {
+  publishWatchlistQuotes(new Map([[key, quote]]));
+}
+
+export function publishWatchlistQuotes(updates: ReadonlyMap<string, WatchlistQuote>): void {
+  if (updates.size === 0) {
+    return;
+  }
+  const quotes = { ...snapshot.quotes };
+  for (const [key, quote] of updates) {
+    quotes[key] = quote;
+  }
   snapshot = {
     ...snapshot,
-    quotes: {
-      ...snapshot.quotes,
-      [key]: quote,
-    },
+    quotes,
+  };
+  emit();
+}
+
+export function pruneWatchlistQuotes(allowedKeys: Iterable<string>): void {
+  const allowed = allowedKeys instanceof Set ? allowedKeys : new Set(allowedKeys);
+  const currentKeys = Object.keys(snapshot.quotes);
+  if (currentKeys.every((key) => allowed.has(key))) {
+    return;
+  }
+  const quotes: Record<string, WatchlistQuote> = {};
+  for (const key of currentKeys) {
+    if (allowed.has(key)) {
+      quotes[key] = snapshot.quotes[key]!;
+    }
+  }
+  snapshot = {
+    ...snapshot,
+    quotes,
   };
   emit();
 }

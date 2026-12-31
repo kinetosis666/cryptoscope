@@ -1,25 +1,17 @@
 "use client";
 
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { getExchange } from "@/lib/market/registry";
-import {
-  watchlistKey,
-  type LiveConnection,
-  type WatchlistExchangeId,
-  type WatchlistItem,
-} from "@/lib/market/types";
+import type { WatchlistExchangeId, WatchlistItem } from "@/lib/market/types";
 import {
   hasStoredWatchlist,
   parseWatchlist,
   serializeWatchlist,
   WATCHLIST_STORAGE_KEY,
 } from "@/lib/watchlist";
+import { createWatchlistLiveSession } from "@/lib/watchlist-live";
 import {
   getWatchlistLiveServerSnapshot,
   getWatchlistLiveSnapshot,
-  publishWatchlistQuote,
-  setWatchlistLiveError,
-  setWatchlistLiveStatus,
   subscribeWatchlistLive,
   type WatchlistLiveState,
 } from "@/lib/watchlist-live-store";
@@ -123,134 +115,12 @@ export function useWatchlistLiveSnapshot(): WatchlistLiveState {
 export function useWatchlistLiveConnection(items: WatchlistItem[]): void {
   const itemKey = items.map((item) => `${item.exchangeId}:${item.nativeSymbol}`).join("|");
 
-  const grouped = useMemo(() => {
-    const next: Record<WatchlistExchangeId, WatchlistItem[]> = { binance: [], kraken: [] };
-    for (const item of items) {
-      next[item.exchangeId].push(item);
-    }
-    return next;
-  }, [items]);
-
   useEffect(() => {
-    let cancelled = false;
-    const connections: LiveConnection[] = [];
-    const abort = new AbortController();
-    const timers: number[] = [];
-
-    const publish = (item: WatchlistItem, ticker: { lastPrice: number; changePercent: number; volume: number; quoteVolume: number }) => {
-      publishWatchlistQuote(watchlistKey(item.exchangeId, item.pairId), {
-        lastPrice: ticker.lastPrice,
-        changePercent: ticker.changePercent,
-        volume: ticker.volume,
-        quoteVolume: ticker.quoteVolume,
-        updatedAt: Date.now(),
-      });
-    };
-
-    const startExchange = async (exchangeId: WatchlistExchangeId) => {
-      const exchangeItems = grouped[exchangeId];
-      if (exchangeItems.length === 0) {
-        setWatchlistLiveStatus(exchangeId, "Disconnected");
-        return;
-      }
-
-      const exchange = getExchange(exchangeId);
-      setWatchlistLiveStatus(exchangeId, "Connecting");
-
-      try {
-        const tickers = await exchange.fetchTickers(
-          exchangeItems.map((item) => ({
-            id: item.pairId,
-            base: item.base,
-            quote: item.quote,
-            nativeSymbol: item.nativeSymbol,
-            streamSymbol: item.streamSymbol,
-          })),
-          abort.signal,
-        );
-        if (cancelled) {
-          return;
-        }
-        for (const item of exchangeItems) {
-          const ticker = tickers[item.nativeSymbol];
-          if (ticker) {
-            publish(item, ticker);
-          }
-        }
-        setWatchlistLiveError(null);
-      } catch (caught) {
-        if (cancelled || abort.signal.aborted) {
-          return;
-        }
-        setWatchlistLiveError(caught instanceof Error ? caught.message : `Unable to load ${exchangeId} watchlist tickers.`);
-      }
-
-      if (cancelled) {
-        return;
-      }
-
-      const connect = () => {
-        if (cancelled) {
-          return;
-        }
-        const live = exchange.connectTickers(
-          exchangeItems.map((item) => ({
-            id: item.pairId,
-            base: item.base,
-            quote: item.quote,
-            nativeSymbol: item.nativeSymbol,
-            streamSymbol: item.streamSymbol,
-          })),
-          {
-            onTicker: (nativeSymbol, ticker) => {
-              const item = exchangeItems.find((entry) => entry.nativeSymbol === nativeSymbol);
-              if (item) {
-                publish(item, ticker);
-              }
-            },
-            onOpen: () => {
-              if (!cancelled) {
-                setWatchlistLiveStatus(exchangeId, "Live");
-                setWatchlistLiveError(null);
-              }
-            },
-            onClose: () => {
-              if (cancelled) {
-                return;
-              }
-              setWatchlistLiveStatus(exchangeId, "Disconnected");
-              const timer = window.setTimeout(() => {
-                connect();
-              }, 2000);
-              timers.push(timer);
-            },
-            onError: () => {
-              if (!cancelled) {
-                setWatchlistLiveStatus(exchangeId, "Disconnected");
-              }
-            },
-          },
-        );
-        connections.push(live);
-      };
-
-      connect();
-    };
-
-    void startExchange("binance");
-    void startExchange("kraken");
-
-    return () => {
-      cancelled = true;
-      abort.abort();
-      for (const timer of timers) {
-        window.clearTimeout(timer);
-      }
-      for (const connection of connections) {
-        connection.close();
-      }
-    };
-  }, [grouped, itemKey]);
+    const session = createWatchlistLiveSession({ items });
+    return () => session.dispose();
+    // itemKey captures the current watchlist membership.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemKey]);
 }
 
 export function useWatchlistLive(items: WatchlistItem[]): WatchlistLiveState {
