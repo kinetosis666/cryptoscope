@@ -21,7 +21,11 @@ import {
 } from "@/lib/chart-drawings";
 import { TrendlinePrimitive } from "@/lib/trendline-primitive";
 import { paneIndicatorSpecs } from "@/lib/indicator-engine";
-import { paneLayoutStretches } from "@/lib/indicator-pane-layout";
+import {
+  paneLayoutStretches,
+  readSavedPaneHeights,
+  writeSavedPaneHeight,
+} from "@/lib/indicator-pane-layout";
 import {
   nextIndicatorSeries,
   type IndicatorOutputSeries,
@@ -187,6 +191,7 @@ export function MarketChart({
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const indicatorSeriesRef = useRef<Map<string, ISeriesApi<"Line">>>(new Map());
   const paneSeriesRef = useRef<Map<string, ISeriesApi<"Line"> | ISeriesApi<"Histogram">>>(new Map());
+  const paneIdsRef = useRef<string[]>([]);
   const barsRef = useRef(bars);
   const appliedHistoryKeyRef = useRef<string | null>(null);
   const appliedChartTypeRef = useRef<ChartType | null>(null);
@@ -287,6 +292,10 @@ export function MarketChart({
     : null;
 
   useEffect(() => {
+    paneIdsRef.current = paneResults.map((pane) => pane.indicatorId);
+  }, [paneResults]);
+
+  useEffect(() => {
     barsRef.current = bars;
   }, [bars]);
 
@@ -342,6 +351,59 @@ export function MarketChart({
     let cancelled = false;
     let chart: IChartApi | null = null;
     let observer: ResizeObserver | null = null;
+    let resizeSaveFrame = 0;
+    let paneResizeActive = false;
+
+    const isPaneResizeHandle = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) {
+        return false;
+      }
+      const cursor = window.getComputedStyle(target).cursor;
+      if (cursor === "row-resize") {
+        return true;
+      }
+      const parent = target.parentElement;
+      return parent != null && window.getComputedStyle(parent).cursor === "row-resize";
+    };
+
+    const saveCompactPaneHeights = () => {
+      const current = chartRef.current;
+      if (!current) {
+        return;
+      }
+      const panes = current.panes();
+      const saved = readSavedPaneHeights();
+      const defaults = paneLayoutStretches(paneIdsRef.current);
+      paneIdsRef.current.forEach((id, index) => {
+        if (id !== "rsi" && id !== "macd") {
+          return;
+        }
+        const stretch = panes[index + 1]?.getStretchFactor();
+        if (typeof stretch !== "number" || !Number.isFinite(stretch)) {
+          return;
+        }
+        const previous = saved[id] ?? defaults.panes[index] ?? null;
+        if (previous != null && Math.abs(previous - stretch) < 0.001) {
+          return;
+        }
+        writeSavedPaneHeight(id, stretch);
+      });
+    };
+
+    const handlePaneResizeStart = (event: PointerEvent) => {
+      paneResizeActive = isPaneResizeHandle(event.target);
+    };
+
+    const handlePaneResizeEnd = () => {
+      if (!paneResizeActive) {
+        return;
+      }
+      paneResizeActive = false;
+      window.cancelAnimationFrame(resizeSaveFrame);
+      resizeSaveFrame = window.requestAnimationFrame(() => {
+        saveCompactPaneHeights();
+      });
+    };
     let resolveReady: (chart: IChartApi) => void = () => {};
     let rejectReady: (reason?: unknown) => void = () => {};
     const ready = new Promise<IChartApi>((resolve, reject) => {
@@ -429,6 +491,9 @@ export function MarketChart({
       });
       chartRef.current = chart;
       chart.subscribeCrosshairMove(handleCrosshair);
+      container.addEventListener("pointerdown", handlePaneResizeStart);
+      window.addEventListener("pointerup", handlePaneResizeEnd);
+      window.addEventListener("pointercancel", handlePaneResizeEnd);
       chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
         if (!range || !onNeedOlderHistoryRef.current) {
           return;
@@ -476,6 +541,10 @@ export function MarketChart({
     return () => {
       cancelled = true;
       observer?.disconnect();
+      window.cancelAnimationFrame(resizeSaveFrame);
+      container.removeEventListener("pointerdown", handlePaneResizeStart);
+      window.removeEventListener("pointerup", handlePaneResizeEnd);
+      window.removeEventListener("pointercancel", handlePaneResizeEnd);
       if (chart) {
         chart.unsubscribeCrosshairMove(handleCrosshair);
         chart.remove();
@@ -856,8 +925,10 @@ export function MarketChart({
             nextPane += 1;
           }
 
+          const paneIds = paneResults.map((pane) => pane.indicatorId);
+          paneIdsRef.current = paneIds;
           const panes = chart.panes();
-          const stretch = paneLayoutStretches(paneResults.map((pane) => pane.indicatorId));
+          const stretch = paneLayoutStretches(paneIds, readSavedPaneHeights());
           panes[0]?.setStretchFactor(stretch.main);
           for (let index = 1; index < panes.length; index += 1) {
             panes[index]?.setStretchFactor(stretch.panes[index - 1] ?? 1);
