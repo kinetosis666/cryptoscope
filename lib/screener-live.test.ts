@@ -185,6 +185,84 @@ test("screener live session ignores ticks after dispose", async () => {
   assert.equal(state?.quotes["BTC/USDT"]?.lastPrice, 48000);
 });
 
+test("screener live session keeps only the latest ticker per symbol in one flush", async () => {
+  const fake = createFakeExchange();
+  let state: ScreenerQuoteState | null = null;
+  let emissions = 0;
+  const session = createScreenerQuoteSession({
+    exchangeId: "binance",
+    pairs: [BTC, ETH],
+    exchange: fake.exchange,
+    flushMs: 40,
+    refreshMs: 10_000,
+    onState: (next) => {
+      emissions += 1;
+      state = next;
+    },
+  });
+
+  await waitFor(() => state?.quotes["BTC/USDT"]?.lastPrice === 48000);
+  fake.handlers.current?.onOpen();
+  const beforeTicks = emissions;
+  fake.handlers.current?.onTicker("BTCUSDT", ticker(48100));
+  fake.handlers.current?.onTicker("BTCUSDT", ticker(48150));
+  fake.handlers.current?.onTicker("ETHUSDT", ticker(2550));
+  fake.handlers.current?.onTicker("BTCUSDT", ticker(48222));
+  assert.equal(state?.quotes["BTC/USDT"]?.lastPrice, 48000);
+  await waitFor(() => state?.quotes["BTC/USDT"]?.lastPrice === 48222);
+  assert.equal(state?.quotes["ETH/USDT"]?.lastPrice, 2550);
+  assert.equal(emissions, beforeTicks + 1);
+  session.dispose();
+});
+
+test("screener live session ignores unknown symbols and invalid ticker payloads", async () => {
+  const fake = createFakeExchange();
+  let state: ScreenerQuoteState | null = null;
+  const session = createScreenerQuoteSession({
+    exchangeId: "binance",
+    pairs: [BTC, ETH],
+    exchange: fake.exchange,
+    flushMs: 0,
+    refreshMs: 10_000,
+    onState: (next) => {
+      state = next;
+    },
+  });
+
+  await waitFor(() => state?.quotes["BTC/USDT"]?.lastPrice === 48000);
+  fake.handlers.current?.onOpen();
+  fake.handlers.current?.onTicker("SOLUSDT", ticker(140));
+  fake.handlers.current?.onTicker("BTCUSDT", { ...ticker(48000), lastPrice: Number.NaN });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(state?.quotes["BTC/USDT"]?.lastPrice, 48000);
+  assert.equal(state?.quotes["SOL/USDT"], undefined);
+  fake.handlers.current?.onTicker("ETHUSDT", ticker(2601));
+  await waitFor(() => state?.quotes["ETH/USDT"]?.lastPrice === 2601);
+  session.dispose();
+});
+
+test("screener live session does not flush pending ticks after dispose", async () => {
+  const fake = createFakeExchange();
+  let state: ScreenerQuoteState | null = null;
+  const session = createScreenerQuoteSession({
+    exchangeId: "binance",
+    pairs: [BTC],
+    exchange: fake.exchange,
+    flushMs: 40,
+    refreshMs: 10_000,
+    onState: (next) => {
+      state = next;
+    },
+  });
+
+  await waitFor(() => state?.quotes["BTC/USDT"]?.lastPrice === 48000);
+  fake.handlers.current?.onOpen();
+  fake.handlers.current?.onTicker("BTCUSDT", ticker(49000));
+  session.dispose();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(state?.quotes["BTC/USDT"]?.lastPrice, 48000);
+});
+
 test("screener live session uses one shared ticker connection for the catalog", async () => {
   const fake = createFakeExchange();
   const session = createScreenerQuoteSession({

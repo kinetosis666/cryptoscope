@@ -2,7 +2,8 @@ import { getExchange } from "./market/registry";
 import type { ExchangeAdapter, ExchangeId, LiveConnection, MarketPair, Ticker24h } from "./market/types";
 import { SCREENER_REFRESH_MS } from "./screener";
 import {
-  applyScreenerTicker,
+  applyScreenerTickers,
+  isUsableScreenerTicker,
   mergeScreenerQuote,
   emptyScreenerQuoteState,
   screenerPairKey,
@@ -39,6 +40,7 @@ export function createScreenerQuoteSession(options: {
   let disposed = false;
   let live = false;
   let quotes: Record<string, Ticker24h> = {};
+  const pendingTickers = new Map<string, Ticker24h>();
   let connection: LiveConnection | null = null;
   let reconnectTimer: TimerHandle | null = null;
   let refreshTimer: TimerHandle | null = null;
@@ -76,8 +78,17 @@ export function createScreenerQuoteSession(options: {
     current?.close();
   };
 
+  const applyPendingTickers = () => {
+    if (pendingTickers.size === 0) {
+      return;
+    }
+    quotes = applyScreenerTickers(quotes, pendingTickers);
+    pendingTickers.clear();
+  };
+
   const flushQuotes = () => {
     flushTimer = null;
+    applyPendingTickers();
     emit(screenerQuoteStateOnSuccess(pairKey, quotes));
   };
 
@@ -111,6 +122,7 @@ export function createScreenerQuoteSession(options: {
         next[pair.id] = live && current ? mergeScreenerQuote(ticker, current) : ticker;
       }
       quotes = next;
+      applyPendingTickers();
       emit(screenerQuoteStateOnSuccess(pairKey, quotes));
     } catch (caught) {
       if (disposed || abort.signal.aborted) {
@@ -162,16 +174,20 @@ export function createScreenerQuoteSession(options: {
     }
     closeConnection();
     live = false;
+    pendingTickers.clear();
     connection = exchange.connectTickers(options.pairs, {
       onTicker: (nativeSymbol, ticker) => {
         if (disposed) {
           return;
         }
         const pair = pairsByNative.get(nativeSymbol);
-        if (!pair) {
+        if (!pair || !isUsableScreenerTicker(ticker)) {
           return;
         }
-        quotes = applyScreenerTicker(quotes, pair.id, ticker);
+        pendingTickers.set(
+          pair.id,
+          mergeScreenerQuote(pendingTickers.get(pair.id) ?? quotes[pair.id], ticker),
+        );
         scheduleFlush();
       },
       onOpen: () => {
@@ -211,6 +227,7 @@ export function createScreenerQuoteSession(options: {
     dispose() {
       disposed = true;
       live = false;
+      pendingTickers.clear();
       abort.abort();
       stopRefresh();
       stopReconnect();

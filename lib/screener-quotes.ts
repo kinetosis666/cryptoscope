@@ -106,3 +106,21 @@ export function applyScreenerTicker(
     [pairId]: mergeScreenerQuote(quotes[pairId], ticker),
   };
 }
+
+export function applyScreenerTickers(
+  quotes: Record<string, Ticker24h>,
+  updates: ReadonlyMap<string, Ticker24h>,
+): Record<string, Ticker24h> {
+  if (updates.size === 0) {
+    return quotes;
+  }
+  const next = { ...quotes };
+  for (const [pairId, ticker] of updates) {
+    next[pairId] = mergeScreenerQuote(quotes[pairId], ticker);
+  }
+  return next;
+}
+
+export function isUsableScreenerTicker(ticker: Ticker24h): boolean {
+  return Number.isFinite(ticker.lastPrice);
+}

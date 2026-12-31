@@ -9,6 +9,8 @@ import {
   shouldApplyScreenerQuoteResult,
   visibleScreenerQuoteState,
   mergeScreenerQuote,
+  applyScreenerTickers,
+  isUsableScreenerTicker,
 } from "./screener-quotes.ts";
 
 const binancePairs = [{ nativeSymbol: "BTCUSDT" }, { nativeSymbol: "ETHUSDT" }];
@@ -77,6 +79,29 @@ test("late screener responses from the previous exchange are ignored", async () 
   assert.equal(current.pairKey, krakenKey);
   assert.equal(current.quotes["BTC/USDT"]?.lastPrice, 48111);
   assert.equal(visibleScreenerQuoteState(current, "kraken", krakenPairs).quotes["BTC/USDT"]?.lastPrice, 48111);
+});
+
+test("applyScreenerTickers copies the quotes object once for several symbols", () => {
+  const current = {
+    "BTC/USDT": ticker(48000),
+    "ETH/USDT": ticker(2500),
+  };
+  const next = applyScreenerTickers(
+    current,
+    new Map([
+      ["BTC/USDT", ticker(48111)],
+      ["ETH/USDT", ticker(2600)],
+    ]),
+  );
+  assert.equal(next["BTC/USDT"]?.lastPrice, 48111);
+  assert.equal(next["ETH/USDT"]?.lastPrice, 2600);
+  assert.equal(current["BTC/USDT"]?.lastPrice, 48000);
+  assert.equal(applyScreenerTickers(current, new Map()), current);
+});
+
+test("isUsableScreenerTicker rejects non-finite last prices", () => {
+  assert.equal(isUsableScreenerTicker(ticker(48000)), true);
+  assert.equal(isUsableScreenerTicker({ ...ticker(48000), lastPrice: Number.NaN }), false);
 });
 
 test("mergeScreenerQuote keeps previous 24h stats when a live tick only updates price", () => {
