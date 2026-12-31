@@ -5,19 +5,34 @@ import type { IChartApi, IPriceLine, ISeriesApi, Logical, MouseEventParams, UTCT
 import { ChartDrawingToolbar } from "@/components/chart-drawing-toolbar";
 import { enableMainChartAutoScale } from "@/lib/chart-autoscale";
 import {
+  appendDraftPoint,
   chartBarsTimeKey,
   createDrawingId,
   distanceToSegment,
+  drawingAnchors,
+  drawingFibLevels,
+  drawingFromDraft,
+  drawingTimeRange,
+  headShouldersNeckline,
+  isMeasureDrawing,
   interpolateTime,
   isChartOverlayTarget,
+  isEditableKeyboardTarget,
+  isPlacementTool,
   loadDrawings,
+  loadFibFullWidth,
+  saveFibFullWidth,
+  moveDrawingAnchor,
+  previewDraftPoints,
   removeDrawingById,
   saveDrawings,
   timeToLogical,
+  translateDrawing,
   type ChartDrawing,
+  type DrawingDraft,
+  type DrawingHandle,
   type DrawingPoint,
   type DrawingTool,
-  type TrendDrawing,
 } from "@/lib/chart-drawings";
 import { TrendlinePrimitive } from "@/lib/trendline-primitive";
 import { paneIndicatorSpecs } from "@/lib/indicator-engine";
@@ -76,9 +91,8 @@ type MarketChartProps = {
 
 type DragState =
   | { kind: "horizontal"; id: string }
-  | { kind: "trend-start"; id: string }
-  | { kind: "trend-end"; id: string }
-  | { kind: "trend-move"; id: string; origin: DrawingPoint; start: DrawingPoint; end: DrawingPoint };
+  | { kind: "anchor"; id: string; index: number }
+  | { kind: "move"; id: string; origin: DrawingPoint; drawing: ChartDrawing };
 
 const UP = "#089981";
 const DOWN = "#f23645";
@@ -218,14 +232,16 @@ export function MarketChart({
   const [drawings, setDrawings] = useState<ChartDrawing[]>([]);
   const [tool, setTool] = useState<DrawingTool>("cursor");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [trendStart, setTrendStart] = useState<DrawingPoint | null>(null);
+  const [draftPoints, setDraftPoints] = useState<DrawingPoint[]>([]);
   const [previewPoint, setPreviewPoint] = useState<DrawingPoint | null>(null);
+  const [fibFullWidth, setFibFullWidth] = useState(false);
   const [seriesEpoch, setSeriesEpoch] = useState(0);
   const [priceScaleWidth, setPriceScaleWidth] = useState(0);
   const drawingsRef = useRef(drawings);
   const toolRef = useRef(tool);
   const selectedIdRef = useRef(selectedId);
-  const trendStartRef = useRef(trendStart);
+  const draftPointsRef = useRef(draftPoints);
+  const fibFullWidthRef = useRef(fibFullWidth);
   const dragRef = useRef<DragState | null>(null);
   const priceLinesRef = useRef<Map<string, IPriceLine>>(new Map());
   const primitiveRef = useRef<TrendlinePrimitive | null>(null);
@@ -263,11 +279,16 @@ export function MarketChart({
     }
   }
 
+  const replaceDraftPoints = (points: DrawingPoint[]) => {
+    draftPointsRef.current = points;
+    setDraftPoints(points);
+  };
+
   if (trackedDrawingKey !== drawingKey) {
     setTrackedDrawingKey(drawingKey);
     setDrawings([]);
     setSelectedId(null);
-    setTrendStart(null);
+    setDraftPoints([]);
     setPreviewPoint(null);
   }
 
@@ -328,14 +349,22 @@ export function MarketChart({
     drawingsRef.current = drawings;
     toolRef.current = tool;
     selectedIdRef.current = selectedId;
-    trendStartRef.current = trendStart;
-  }, [drawings, selectedId, tool, trendStart]);
+    draftPointsRef.current = draftPoints;
+    fibFullWidthRef.current = fibFullWidth;
+  }, [draftPoints, drawings, fibFullWidth, selectedId, tool]);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      setFibFullWidth(loadFibFullWidth());
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, []);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       setDrawings(loadDrawings(exchangeId, pairId, timeframe));
       setSelectedId(null);
-      setTrendStart(null);
+      replaceDraftPoints([]);
       setPreviewPoint(null);
       dragRef.current = null;
     });
@@ -1040,7 +1069,7 @@ export function MarketChart({
     if (!chart) {
       return;
     }
-    const drawingActive = tool === "horizontal" || tool === "trend" || dragRef.current !== null;
+    const drawingActive = isPlacementTool(tool) || dragRef.current !== null;
     chart.applyOptions({
       handleScroll: !drawingActive,
       handleScale: !drawingActive,
@@ -1102,11 +1131,16 @@ export function MarketChart({
           series.attachPrimitive(primitive);
           primitiveRef.current = primitive;
         }
+        const draft: DrawingDraft | null =
+          isPlacementTool(tool) && draftPoints.length > 0 ? { tool, points: draftPoints } : null;
+        const previewPoints = previewDraftPoints(draft, previewPoint);
         primitive.setState(
-          drawings.filter((drawing): drawing is TrendDrawing => drawing.type === "trend"),
+          drawings.filter((drawing) => drawing.type !== "horizontal"),
           selectedId,
-          tool === "trend" && trendStart && previewPoint ? { start: trendStart, end: previewPoint } : null,
+          previewPoints && draft ? { tool: draft.tool, points: previewPoints } : null,
           barsRef.current,
+          null,
+          fibFullWidth,
         );
         primitive.setHorizontalPreview(tool === "horizontal" && previewPoint ? previewPoint.price : null);
       })
@@ -1114,16 +1148,19 @@ export function MarketChart({
     return () => {
       cancelled = true;
     };
-  }, [barsTimeKey, drawings, previewPoint, selectedId, seriesEpoch, tool, trendStart]);
+  }, [barsTimeKey, draftPoints, drawings, fibFullWidth, previewPoint, selectedId, seriesEpoch, tool]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isEditableKeyboardTarget(event.target)) {
+        return;
+      }
       if ((event.key === "Delete" || event.key === "Backspace") && selectedIdRef.current) {
         persistDrawings(removeDrawingById(drawingsRef.current, selectedIdRef.current));
         setSelectedId(null);
       }
       if (event.key === "Escape") {
-        setTrendStart(null);
+        replaceDraftPoints([]);
         setPreviewPoint(null);
         setTool("cursor");
       }
@@ -1143,33 +1180,89 @@ export function MarketChart({
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };
 
-  const hitTest = (x: number, y: number): { id: string; handle: DragState["kind"] } | null => {
+  const hitTest = (x: number, y: number): { id: string; handle: DrawingHandle } | null => {
     const chart = chartRef.current;
     const series = priceSeriesRef.current;
     if (!chart || !series) {
       return null;
     }
+    const pane = chart.paneSize(0);
     for (const drawing of [...drawingsRef.current].reverse()) {
       if (drawing.type === "horizontal") {
         const lineY = series.priceToCoordinate(drawing.price);
         if (lineY !== null && Math.abs(lineY - y) <= HIT_LINE_PX) {
-          return { id: drawing.id, handle: "horizontal" };
+          return { id: drawing.id, handle: { kind: "horizontal" } };
         }
         continue;
       }
-      const start = drawingToScreen(chart, series, barsRef.current, drawing.start);
-      const end = drawingToScreen(chart, series, barsRef.current, drawing.end);
-      if (!start || !end) {
+      const anchors = drawingAnchors(drawing);
+      const screen = anchors.map((anchor) => drawingToScreen(chart, series, barsRef.current, anchor));
+      if (screen.length === 0 || screen.some((point) => point === null)) {
         continue;
       }
-      if (Math.hypot(start.x - x, start.y - y) <= HIT_HANDLE_PX) {
-        return { id: drawing.id, handle: "trend-start" };
+      const points = screen as Array<{ x: number; y: number }>;
+      for (let index = 0; index < points.length; index += 1) {
+        const point = points[index]!;
+        if (Math.hypot(point.x - x, point.y - y) <= HIT_HANDLE_PX) {
+          return { id: drawing.id, handle: { kind: "anchor", index } };
+        }
       }
-      if (Math.hypot(end.x - x, end.y - y) <= HIT_HANDLE_PX) {
-        return { id: drawing.id, handle: "trend-end" };
+      for (let index = 0; index < points.length - 1; index += 1) {
+        if (distanceToSegment({ x, y }, points[index]!, points[index + 1]!) <= HIT_LINE_PX) {
+          return { id: drawing.id, handle: { kind: "move" } };
+        }
       }
-      if (distanceToSegment({ x, y }, start, end) <= HIT_LINE_PX) {
-        return { id: drawing.id, handle: "trend-move" };
+      if (drawing.type === "head-shoulders") {
+        const neckline = headShouldersNeckline(drawing.points);
+        if (neckline) {
+          const neckStart = drawingToScreen(chart, series, barsRef.current, neckline.start);
+          const neckEnd = drawingToScreen(chart, series, barsRef.current, neckline.end);
+          if (
+            neckStart &&
+            neckEnd &&
+            distanceToSegment({ x, y }, neckStart, neckEnd) <= HIT_LINE_PX
+          ) {
+            return { id: drawing.id, handle: { kind: "move" } };
+          }
+        }
+      }
+      if (isMeasureDrawing(drawing) && points.length === 2) {
+        const left = Math.min(points[0]!.x, points[1]!.x);
+        const right = Math.max(points[0]!.x, points[1]!.x);
+        const top = Math.min(points[0]!.y, points[1]!.y);
+        const bottom = Math.max(points[0]!.y, points[1]!.y);
+        const inside =
+          x >= left - HIT_LINE_PX &&
+          x <= right + HIT_LINE_PX &&
+          y >= top - HIT_LINE_PX &&
+          y <= bottom + HIT_LINE_PX;
+        if (inside) {
+          return { id: drawing.id, handle: { kind: "move" } };
+        }
+      }
+      const levels = drawingFibLevels(drawing);
+      const range = drawingTimeRange(drawing);
+      if (levels.length > 0 && range) {
+        const from = drawingToScreen(chart, series, barsRef.current, {
+          time: range.from,
+          price: drawingAnchors(drawing)[0]?.price ?? 0,
+        });
+        const to = drawingToScreen(chart, series, barsRef.current, {
+          time: range.to,
+          price: drawingAnchors(drawing)[0]?.price ?? 0,
+        });
+        if (from && to) {
+          const left = fibFullWidthRef.current ? 0 : Math.min(from.x, to.x);
+          const right = fibFullWidthRef.current ? pane.width : Math.max(from.x, to.x);
+          if (x >= left - HIT_LINE_PX && x <= right + HIT_LINE_PX) {
+            for (const level of levels) {
+              const levelY = series.priceToCoordinate(level.price);
+              if (levelY !== null && Math.abs(levelY - y) <= HIT_LINE_PX) {
+                return { id: drawing.id, handle: { kind: "move" } };
+              }
+            }
+          }
+        }
       }
     }
     return null;
@@ -1194,26 +1287,20 @@ export function MarketChart({
       return;
     }
 
-    if (tool === "horizontal") {
-      persistDrawings([
-        ...drawingsRef.current,
-        { id: createDrawingId(), type: "horizontal", price: drawingPoint.price },
-      ]);
-      setPreviewPoint(null);
-      return;
-    }
-
-    if (tool === "trend") {
-      if (!trendStartRef.current) {
-        setTrendStart(drawingPoint);
+    if (isPlacementTool(tool)) {
+      const nextDraft = appendDraftPoint(
+        draftPointsRef.current.length > 0 ? { tool, points: draftPointsRef.current } : null,
+        tool,
+        drawingPoint,
+      );
+      const completed = drawingFromDraft(nextDraft, createDrawingId());
+      if (!completed) {
+        replaceDraftPoints(nextDraft.points);
         setPreviewPoint(drawingPoint);
         return;
       }
-      persistDrawings([
-        ...drawingsRef.current,
-        { id: createDrawingId(), type: "trend", start: trendStartRef.current, end: drawingPoint },
-      ]);
-      setTrendStart(null);
+      persistDrawings([...drawingsRef.current, completed]);
+      replaceDraftPoints([]);
       setPreviewPoint(null);
       return;
     }
@@ -1231,20 +1318,17 @@ export function MarketChart({
       if (!drawing) {
         return;
       }
-      if (hit.handle === "trend-move" && drawing.type === "trend") {
+      if (hit.handle.kind === "move") {
         dragRef.current = {
-          kind: "trend-move",
+          kind: "move",
           id: drawing.id,
           origin: drawingPoint,
-          start: drawing.start,
-          end: drawing.end,
+          drawing,
         };
-      } else if (hit.handle === "horizontal") {
+      } else if (hit.handle.kind === "horizontal") {
         dragRef.current = { kind: "horizontal", id: drawing.id };
-      } else if (hit.handle === "trend-start") {
-        dragRef.current = { kind: "trend-start", id: drawing.id };
-      } else if (hit.handle === "trend-end") {
-        dragRef.current = { kind: "trend-end", id: drawing.id };
+      } else {
+        dragRef.current = { kind: "anchor", id: drawing.id, index: hit.handle.index };
       }
       chart.applyOptions({ handleScroll: false, handleScale: false });
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -1266,7 +1350,7 @@ export function MarketChart({
       return;
     }
 
-    if (tool === "horizontal" || (tool === "trend" && trendStartRef.current)) {
+    if (tool === "horizontal" || (isPlacementTool(tool) && draftPointsRef.current.length > 0)) {
       setPreviewPoint(drawingPoint);
     }
 
@@ -1278,26 +1362,18 @@ export function MarketChart({
       if (drawing.id !== drag.id) {
         return drawing;
       }
-      if (drag.kind === "horizontal" && drawing.type === "horizontal") {
-        return { ...drawing, price: drawingPoint.price };
+      if (drag.kind === "horizontal") {
+        return moveDrawingAnchor(drawing, 0, drawingPoint);
       }
-      if (drawing.type !== "trend") {
-        return drawing;
+      if (drag.kind === "anchor") {
+        return moveDrawingAnchor(drawing, drag.index, drawingPoint);
       }
-      if (drag.kind === "trend-start") {
-        return { ...drawing, start: drawingPoint };
-      }
-      if (drag.kind === "trend-end") {
-        return { ...drawing, end: drawingPoint };
-      }
-      if (drag.kind === "trend-move") {
-        const deltaTime = drawingPoint.time - drag.origin.time;
-        const deltaPrice = drawingPoint.price - drag.origin.price;
-        return {
-          ...drawing,
-          start: { time: drag.start.time + deltaTime, price: drag.start.price + deltaPrice },
-          end: { time: drag.end.time + deltaTime, price: drag.end.price + deltaPrice },
-        };
+      if (drag.kind === "move") {
+        return translateDrawing(
+          drag.drawing,
+          drawingPoint.time - drag.origin.time,
+          drawingPoint.price - drag.origin.price,
+        );
       }
       return drawing;
     });
@@ -1313,7 +1389,7 @@ export function MarketChart({
     saveDrawings(exchangeId, pairId, timeframe, drawingsRef.current);
     const chart = chartRef.current;
     if (chart) {
-      const drawingActive = tool === "horizontal" || tool === "trend";
+      const drawingActive = isPlacementTool(tool);
       chart.applyOptions({
         handleScroll: !drawingActive,
         handleScale: !drawingActive,
@@ -1329,7 +1405,7 @@ export function MarketChart({
       onPointerUpCapture={tool === "select" ? handlePointerUp : undefined}
     >
       <div ref={containerRef} className="absolute inset-0" />
-      {tool === "horizontal" || tool === "trend" ? (
+      {isPlacementTool(tool) ? (
         <div
           className="absolute inset-0 z-10 cursor-crosshair"
           onPointerDown={handlePointerDown}
@@ -1359,9 +1435,14 @@ export function MarketChart({
         tool={tool}
         canDelete={selectedId !== null}
         canClear={drawings.length > 0}
+        fibFullWidth={fibFullWidth}
+        onFibFullWidth={(enabled) => {
+          setFibFullWidth(enabled);
+          saveFibFullWidth(enabled);
+        }}
         onTool={(next) => {
           setTool(next);
-          setTrendStart(null);
+          replaceDraftPoints([]);
           setPreviewPoint(null);
           if (next !== "select") {
             setSelectedId(null);
@@ -1382,7 +1463,7 @@ export function MarketChart({
           if (window.confirm("Delete all drawings on this chart?")) {
             persistDrawings([]);
             setSelectedId(null);
-            setTrendStart(null);
+            replaceDraftPoints([]);
             setPreviewPoint(null);
           }
         }}
